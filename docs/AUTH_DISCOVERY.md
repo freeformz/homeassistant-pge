@@ -4,16 +4,20 @@ Protocol notes for the unofficial Portland General Electric portal login chain u
 
 ## Happy path
 
-1. Cognito `InitiateAuth` with `USER_PASSWORD_AUTH` (public client id from portal bundle).
-   If Cognito issues an SMS challenge, the interactive form collects the code. The challenge response
-   uses the matching Cognito session and username. Neither is a substitute for the refresh token.
+1. HA uses `USER_SRP_AUTH` and answers `PASSWORD_VERIFIER` with the canonical pool identity.
+   If Cognito requests SMS, the interactive form collects the code for the pending session. When the result
+   includes `NewDeviceMetadata`, HA calls [ConfirmDevice](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ConfirmDevice.html)
+   with the Cognito access token, device key and a fresh verifier. It doesn't request trusted-device sign-in.
+   The CLI retains its non-interactive `USER_PASSWORD_AUTH` path.
 2. Exchange Cognito `IdToken` at Apigee `pg-token-implicit-aws/token` → short-lived bearer + `expires_at`. Only on a listed host or the operator pin ([DATA_CONTRACT.md](DATA_CONTRACT.md#endpoint)).
 3. GraphQL account discovery with the Apigee bearer:
    - `getAccountInfo` → encrypted person id + each group's `defaultAccount` number.
    - `getAccountDetailList` (`groupId: ALL_ACCTS`, `accountStatus: ACTIVE`) → full ACTIVE account list for the login, via a minimal document (`totalCount`, `accounts { accountNumber encryptedPersonId }`). Gated on `accountMeta.totalAccounts`: skipped when the group defaults already cover every account (single-account logins avoid the extra round-trip); unknown `totalAccounts` still enumerates.
    - Merge (union, defaults first) so non-default accounts on a shared login are selectable in config flow. Soft-fail transient detail-list errors and keep `getAccountInfo` defaults; MFA/CAPTCHA challenges on the detail-list call fail closed.
    - Token exchange and discovery read a status the same way, whatever the body (fork issue 113). Only HTTP 401 is an auth failure. A 429 is a `PGERateLimitError` with the `Retry-After` delay (default 60 s, cap 300 s), which sets the per-email login cooldown; it is raised after Cognito accepted the password, so it is never a password reject. A 403 or a JSON 4xx is a connection error. None of these opens reauth or fails over. A host failure (no answer, a redirect, a 5xx, a non-JSON body) fails over: in discovery it marks the host failed and repeats the token exchange on the next host, so a bearer only goes to the host that issued it.
-4. HA passes only the refresh credential to background renewals. A definitive Cognito rejection stops
+4. For [device-bound refresh](https://docs.aws.amazon.com/cognito/latest/developerguide/troubleshooting.html#troubleshoot_invalid_refresh_token),
+   HA sends the confirmed `DEVICE_KEY` with `REFRESH_TOKEN` in `REFRESH_TOKEN_AUTH`. An unbound
+   entry sends only its refresh token. A definitive Cognito rejection stops
    further renewal attempts by that manager. A replacement session requires interactive sign-in. Transient
    errors do not invalidate the stored session. A runtime challenge never opens an SMS dialog on its own:
    HA requests reauthentication for MFA, while CAPTCHA stops the attempt without prompting for a password.
@@ -21,7 +25,7 @@ Protocol notes for the unofficial Portland General Electric portal login chain u
 
 ## Rejected password
 
-`PGEPasswordRejectedError` (a subclass of `PGEAuthenticationError`) marks a definite reject: sending the same password again cannot succeed and counts toward Cognito's password lockout. Only the `USER_PASSWORD_AUTH` call raises it, and only for these Cognito answers:
+`PGEPasswordRejectedError` marks a definite rejection of a password or SRP proof, not a failed SMS or renewal:
 
 | Cognito answer | Meaning |
 | --- | --- |

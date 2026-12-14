@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,6 +22,7 @@ from custom_components.pge_energy.exceptions import (
 from custom_components.pge_energy.portal_auth import (
     COGNITO_CLIENT_ID,
     COGNITO_URL,
+    DeviceConfirmationError,
     ExpiredSmsCodeError,
     InvalidSmsCodeError,
     SmsMfaRequiredError,
@@ -664,6 +666,110 @@ def _auth_flows(session) -> list[str]:
     ]
 
 
+_SRP_CHALLENGE = {
+    "Session": "synthetic-proof-session",
+    "ChallengeName": "PASSWORD_VERIFIER",
+    "ChallengeParameters": {
+        "USER_ID_FOR_SRP": "canonical-user",
+        "SALT": "80ff",
+        "SRP_B": "ba57",
+        "SECRET_BLOCK": "c3ludGhldGlj",
+    },
+}
+_TRACKED_LOGIN = {
+    **_COGNITO_OK[1]["AuthenticationResult"],
+    "RefreshToken": "synthetic-refresh",
+    "NewDeviceMetadata": {"DeviceKey": "synthetic-key", "DeviceGroupKey": "synthetic-group"},
+}
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+async def test_srp_login_does_not_send_password_or_request_trusted_device(tracked, caplog):
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.portal_auth")
+    result = dict(_TRACKED_LOGIN)
+    if not tracked:
+        del result["NewDeviceMetadata"]
+    responses = [(200, _SRP_CHALLENGE), (200, {"AuthenticationResult": result})]
+    if tracked:
+        responses.append((200, {"UserConfirmationNecessary": False}))
+    session = _mock_session_post([*responses, _APIGEE_OK, _DISCOVERY_OK])
+    with patch(_CLIENT_SESSION, return_value=session):
+        login = await async_login_or_refresh(
+            email="alias@example.com", password="private-password", refresh_credential=None, use_srp=True
+        )
+    first, proof, *tail = session.post.call_args_list
+    assert first.kwargs["json"]["AuthFlow"] == "USER_SRP_AUTH"
+    assert int(first.kwargs["json"]["AuthParameters"]["SRP_A"], 16) > 0
+    assert first.kwargs["json"]["AuthParameters"]["USERNAME"] == "alias@example.com"
+    assert proof.kwargs["json"]["Session"] == "synthetic-proof-session"
+    answers = proof.kwargs["json"]["ChallengeResponses"]
+    assert answers["USERNAME"] == "canonical-user"
+    assert answers["PASSWORD_CLAIM_SECRET_BLOCK"] == _SRP_CHALLENGE["ChallengeParameters"]["SECRET_BLOCK"]
+    assert len(base64.b64decode(answers["PASSWORD_CLAIM_SIGNATURE"], validate=True)) == 32
+    assert "private-password" not in repr(session.post.call_args_list)
+    assert login.device_key == ("synthetic-key" if tracked else None)
+    assert [r.kwargs["headers"].get("X-Amz-Target") for r in tail if r.args == (COGNITO_URL,)] == (
+        ["AWSCognitoIdentityProviderService.ConfirmDevice"] if tracked else []
+    )
+    for private in ("private-password", "synthetic-key", "synthetic-refresh", answers["PASSWORD_CLAIM_SIGNATURE"]):
+        assert private not in caplog.text
+        assert private not in repr(login)
+
+
+async def test_srp_uses_canonical_user_when_sms_has_no_username():
+    sms = {"ChallengeName": "SMS_MFA", "Session": "challenge-session"}
+    session = _mock_session_post([(200, _SRP_CHALLENGE), (200, sms), (400, {"__type": "CodeMismatchException"})])
+    with patch(_CLIENT_SESSION, return_value=session):
+        with pytest.raises(SmsMfaRequiredError) as pending:
+            await async_login_or_refresh(
+                email="alias@example.com", password="private-password", refresh_credential=None, use_srp=True
+            )
+        with pytest.raises(InvalidSmsCodeError):
+            await async_submit_sms_code(pending.value, "012345")
+    assert session.post.call_args.kwargs["json"]["ChallengeResponses"]["USERNAME"] == "canonical-user"
+    assert session.post.call_args.kwargs["json"]["Session"] == "challenge-session"
+
+
+@pytest.mark.parametrize("field,value", [("SALT", ""), ("USER_ID_FOR_SRP", None), ("SRP_B", "0"), ("SRP_B", "xyz")])
+async def test_srp_rejects_incomplete_or_invalid_challenge_without_password_fallback(field, value):
+    params = {**_SRP_CHALLENGE["ChallengeParameters"], field: value}
+    session = _mock_session_post([(200, {**_SRP_CHALLENGE, "ChallengeParameters": params})])
+    with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEAuthenticationError):
+        await async_login_or_refresh(
+            email="alias@example.com", password="private", refresh_credential=None, use_srp=True
+        )
+    assert _auth_flows(session) == ["USER_SRP_AUTH"]
+    assert session.post.call_count == 1
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"DeviceGroupKey": "group"}, {"DeviceKey": "key"}])
+async def test_incomplete_device_binding_does_not_create_a_session(metadata):
+    session = _mock_session_post([(200, {"AuthenticationResult": {**_TRACKED_LOGIN, "NewDeviceMetadata": metadata}})])
+    challenge = SmsMfaRequiredError(username="canonical-user", session="challenge-session")
+    with patch(_CLIENT_SESSION, return_value=session), pytest.raises(DeviceConfirmationError):
+        await async_submit_sms_code(challenge, "012345")
+    assert session.post.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ((400, {"__type": "NotAuthorizedException", "message": "private-sentinel"}), DeviceConfirmationError),
+        ((400, {"__type": "TooManyRequestsException"}), PGERateLimitError),
+        ((503, {}), PGEConnectionError),
+    ],
+)
+async def test_device_confirmation_failure_never_replays_an_accepted_sms(response, expected, caplog):
+    caplog.set_level(logging.DEBUG)
+    session = _mock_session_post([(200, {"AuthenticationResult": _TRACKED_LOGIN}), response])
+    challenge = SmsMfaRequiredError(username="canonical-user", session="challenge-session")
+    with patch(_CLIENT_SESSION, return_value=session), pytest.raises(expected) as error:
+        await async_submit_sms_code(challenge, "012345")
+    assert session.post.call_count == 2
+    assert "private-sentinel" not in caplog.text + str(error.value)
+    assert "synthetic-key" not in caplog.text + str(error.value)
+
+
 class TestSmsMfa:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -694,6 +800,7 @@ class TestSmsMfa:
                 "AuthenticationResult": {
                     "IdToken": "id.jwt.token",
                     "RefreshToken": "new-refresh",
+                    "AccessToken": "private-cognito-access",
                     "NewDeviceMetadata": {"DeviceKey": "private-device", "DeviceGroupKey": "private-group"},
                 }
             },
@@ -702,7 +809,14 @@ class TestSmsMfa:
             **_DISCOVERY_OK[1]["data"]["getAccountInfo"],
             "accountMeta": {"totalAccounts": 1},
         }
-        success = _mock_session_post([cognito_ok, _APIGEE_OK, (200, {"data": {"getAccountInfo": discovery}})])
+        success = _mock_session_post(
+            [
+                cognito_ok,
+                (200, {"UserConfirmationNecessary": True}),
+                _APIGEE_OK,
+                (200, {"data": {"getAccountInfo": discovery}}),
+            ]
+        )
         origin = PGE_API_HOSTS[0]
         resolver = ApiHostResolver(origins=(origin,))
         resolver.mark_success(origin, reason="test host already verified")
@@ -737,7 +851,19 @@ class TestSmsMfa:
                 "ClientId": COGNITO_CLIENT_ID,
                 "Session": cognito_session,
             }
-        exchange, discover = success.post.call_args_list[1:]
+        confirm, exchange, discover = success.post.call_args_list[1:]
+        assert confirm.args == (COGNITO_URL,)
+        assert confirm.kwargs["headers"]["X-Amz-Target"] == "AWSCognitoIdentityProviderService.ConfirmDevice"
+        assert confirm.kwargs["allow_redirects"] is False
+        body = confirm.kwargs["json"]
+        assert body["AccessToken"] == "private-cognito-access"
+        assert body["DeviceKey"] == result.device_key == "private-device"
+        verifier = body["DeviceSecretVerifierConfig"]
+        for field in ("Salt", "PasswordVerifier"):
+            assert base64.b64decode(verifier[field], validate=True)
+            assert verifier[field] not in caplog.text
+        assert "private-device" not in repr(result)
+        assert "private-cognito-access" not in caplog.text
         assert exchange.args == (token_exchange_url(origin),)
         assert exchange.kwargs["headers"]["idp_access_token"] == "id.jwt.token"
         assert discover.args == (graphql_url(origin),)
@@ -876,6 +1002,23 @@ async def test_refresh_trace_is_opt_in_and_never_echoes_provider_text(message, c
             assert f"refresh refused http=400 category={category}" in caplog.text
         else:
             assert "PGE auth trace:" not in caplog.text
+
+
+@pytest.mark.parametrize("replacement", ["rotated", None])
+async def test_bound_refresh_sends_device_key_only_to_cognito(replacement):
+    token_data = {**_COGNITO_OK[1]["AuthenticationResult"]}
+    if replacement:
+        token_data["RefreshToken"] = replacement
+    session = _mock_session_post([(200, {"AuthenticationResult": token_data}), _APIGEE_OK, _DISCOVERY_OK])
+    with patch(_CLIENT_SESSION, return_value=session):
+        result = await async_login_or_refresh(
+            email="user@example.com", password=None, refresh_credential="original", device_key="bound-key"
+        )
+    first, *others = session.post.call_args_list
+    assert first.kwargs["json"]["AuthParameters"] == {"REFRESH_TOKEN": "original", "DEVICE_KEY": "bound-key"}
+    assert result.refresh_credential == (replacement or "original")
+    assert result.device_key == "bound-key"
+    assert all("bound-key" not in repr(call) for call in others)
 
 
 class TestDefinitePasswordReject:

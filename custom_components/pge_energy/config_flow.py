@@ -30,7 +30,7 @@ from homeassistant.helpers.selector import (
 from . import portal_auth
 from .api import PGEApiClient
 from .api_host import HostOverrideError, parse_host_override
-from .auth import PGEAuthManager, generate_stable_account_key
+from .auth import PGEAuthManager, generate_stable_account_key, get_login_budget
 from .billing_api import PGEBillingApiClient
 from .const import (
     AUTH_MODE_CREDENTIAL,
@@ -46,6 +46,7 @@ from .const import (
     CONF_BILL_PDF_ROLLING_COUNT,
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
     CONF_CORRECTION_WINDOW,
+    CONF_DEVICE_KEY,
     CONF_DOWNLOAD_BILL_PDFS,
     CONF_EMAIL,
     CONF_ENCRYPTED_ACCOUNT_NUMBER,
@@ -179,6 +180,8 @@ def _login_error(err: Exception) -> str:
         return "mfa_unsupported"
     if isinstance(err, PGECaptchaUnsupportedError):
         return "captcha_unsupported"
+    if isinstance(err, portal_auth.DeviceConfirmationError):
+        return "device_confirmation_failed"
     if isinstance(err, PGEAuthenticationError):
         return "invalid_auth"
     if isinstance(err, PGEConnectionError):
@@ -213,7 +216,9 @@ class _InteractiveSignIn:
             return None
         self._signing_in = True
         try:
-            return await portal_auth.async_login_or_refresh(email=email, password=password, refresh_credential=None)
+            return await portal_auth.async_login_or_refresh(
+                email=email, password=password, refresh_credential=None, use_srp=True
+            )
         except portal_auth.SmsMfaRequiredError as challenge:
             # The traceback can retain the initiating password via frame locals.
             challenge.__traceback__ = None
@@ -383,6 +388,13 @@ async def _async_check_account_usage(
     return None
 
 
+def _note_interactive_login(hass: HomeAssistant, email: str, result: portal_auth.PortalAuthResult) -> None:
+    # Preserve the normal short/unknown-expiry grace window across the immediate entry reload.
+    # Never infer freshness from merely restoring a token from disk.
+    if budget := get_login_budget(hass, email):
+        budget.note_issued(result.access_token)
+
+
 async def _async_prepare_credential_update(
     hass: HomeAssistant,
     entry: config_entries.ConfigEntry,
@@ -396,6 +408,7 @@ async def _async_prepare_credential_update(
     if not result.refresh_credential:
         return "no_refresh_credential"
 
+    _note_interactive_login(hass, email, result)
     account_key = str(entry.data.get(CONF_ACCOUNT_KEY, ""))
     encrypted_person_id = result.encrypted_person_id or str(entry.data.get(CONF_ENCRYPTED_PERSON_ID, ""))
     if not result.account_ids:
@@ -419,6 +432,10 @@ async def _async_prepare_credential_update(
         CONF_PASSWORD_REJECTED: False,
     }
     update_data.pop(CONF_PASSWORD, None)
+    if result.device_key:
+        update_data[CONF_DEVICE_KEY] = result.device_key
+    else:
+        update_data.pop(CONF_DEVICE_KEY, None)
     if result.encrypted_person_id:
         update_data[CONF_ENCRYPTED_PERSON_ID] = result.encrypted_person_id
     if result.expires_at is not None:
@@ -518,6 +535,7 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not result.refresh_credential:
             return self._credential_form(reauth=False, error="no_refresh_credential")
 
+        _note_interactive_login(self.hass, email, result)
         account_key = generate_stable_account_key(account_id)
         encrypted_person_id = result.encrypted_person_id or ""
         error = await _async_check_account_usage(
@@ -550,6 +568,8 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_REFRESH_CREDENTIAL: result.refresh_credential,
             **billing_ids,
         }
+        if result.device_key:
+            data[CONF_DEVICE_KEY] = result.device_key
         if result.expires_at is not None:
             data[CONF_TOKEN_EXPIRES_AT] = result.expires_at.isoformat()
 

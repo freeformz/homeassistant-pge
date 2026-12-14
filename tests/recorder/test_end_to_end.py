@@ -76,7 +76,14 @@ from custom_components.pge_energy import alerts as pge_alerts
 from custom_components.pge_energy import api_host, backfill
 from custom_components.pge_energy import store as store_module
 from custom_components.pge_energy.auth import generate_stable_account_key
-from custom_components.pge_energy.const import DOMAIN, VERSION
+from custom_components.pge_energy.const import (
+    CONF_BEARER_TOKEN,
+    CONF_DEVICE_KEY,
+    CONF_REFRESH_CREDENTIAL,
+    CONF_TOKEN_EXPIRES_AT,
+    DOMAIN,
+    VERSION,
+)
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
 from custom_components.pge_energy.panel_settings import PanelSettings, async_save_panel_settings
@@ -86,7 +93,10 @@ from tests.recorder.pge_fake_backend import (
     BIG_MIDNIGHT,
     BIG_MIDNIGHT_KWH,
     BILL_PDF_PATH,
+    COGNITO_DEVICE_KEY,
     COGNITO_HOST,
+    COGNITO_REFRESH,
+    COGNITO_TARGET,
     PACIFIC,
     FakePgeBackend,
     day_amount,
@@ -108,7 +118,6 @@ TODAY_HOUR = datetime(2026, 7, 22, 0, tzinfo=PACIFIC)
 BILLING_HISTORY_START = datetime(2019, 1, 1, tzinfo=UTC)
 
 EMAIL = "e2e-user@example.com"
-# Synthetic. Asserted by comparison only, so a failure never prints it.
 PASSWORD = "synthetic-password-for-tests"
 ACCOUNT_ID = "0000000000"
 ACCOUNT_KEY = generate_stable_account_key(ACCOUNT_ID)
@@ -195,7 +204,6 @@ def hass_config_dir(hass_tmp_config_dir: str) -> str:
 def backend(request: pytest.FixtureRequest) -> FakePgeBackend:
     return FakePgeBackend(
         email=EMAIL,
-        password=PASSWORD,
         account_id=ACCOUNT_ID,
         published_end=PUBLISHED_END,
         service_start=date(2026, 1, 1),
@@ -321,7 +329,9 @@ async def e2e(
             if backend.sms_code is not None:
                 assert result["type"] is FlowResultType.FORM
                 assert result["step_id"] == "sms_code"
-                assert backend.password_logins == 1 and not backend.usage_requests("HOURLY")
+                assert backend.srp_logins == 1
+                assert not backend.device_confirmed
+                assert not backend.usage_requests("HOURLY")
                 result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": backend.sms_code})
         finally:
             unsub()
@@ -459,32 +469,81 @@ async def test_config_flow_logs_in_and_creates_the_entry(e2e: EndToEnd) -> None:
     assert entry.data["email"] == EMAIL
     assert entry.data["auth_mode"] == "credential"
 
-    logins = [r for r in e2e.backend.requests if r.url.host == COGNITO_HOST]
-    first = logins[0]
-    assert first.method == "POST"
-    assert str(first.url) == f"https://{COGNITO_HOST}/"
-    assert first.headers["Content-Type"] == "application/x-amz-json-1.1"
-    assert first.headers["X-Amz-Target"] == "AWSCognitoIdentityProviderService.InitiateAuth"
-    assert first.json["AuthFlow"] == "USER_PASSWORD_AUTH"
-    assert first.json["ClientId"] == "4q9nbgmi0gcks5t7d6fkhubfnm"
-    assert first.json["AuthParameters"]["USERNAME"] == EMAIL
-    password_sent = first.json["AuthParameters"].get("PASSWORD") == PASSWORD
-    assert password_sent, "the login did not carry the configured password"
-    # The password goes to Cognito and nowhere else.
-    for request in e2e.backend.requests:
-        if request.url.host != COGNITO_HOST:
-            assert PASSWORD not in repr(request.json)
-            assert PASSWORD not in str(request.url)
+    backend = e2e.backend
+    logins = [r for r in backend.requests if r.url.host == COGNITO_HOST]
+    challenges = ["PASSWORD_VERIFIER"]
+    if backend.sms_code is not None:
+        challenges.append("SMS_MFA")
+    # Cognito asks for explicit device trust, but HA only confirms the device.
+    # Neither the first poll nor the backfill needs another login.
+    assert [r.headers["X-Amz-Target"].removeprefix(COGNITO_TARGET) for r in logins] == [
+        "InitiateAuth",
+        *("RespondToAuthChallenge" for _ in challenges),
+        "ConfirmDevice",
+    ]
+    assert logins[0].json["AuthFlow"] == "USER_SRP_AUTH"
+    assert [r.json["ChallengeName"] for r in logins[1:-1]] == challenges
+    assert backend.device_confirmed
+    assert backend.sms_verifications == int(backend.sms_code is not None)
+    assert entry.data[CONF_REFRESH_CREDENTIAL] == COGNITO_REFRESH
+    assert entry.data[CONF_DEVICE_KEY] == COGNITO_DEVICE_KEY
 
-    # Neither the first poll nor the backfill should send another SMS.
-    assert e2e.backend.password_logins == 1
-    assert e2e.backend.sms_verifications == int(e2e.backend.sms_code is not None)
-    assert e2e.backend.refresh_logins == 1
+    for request in backend.requests:
+        assert PASSWORD not in repr(request.json)
+        assert PASSWORD not in str(request.url)
+    verifier_proof = logins[1].json["ChallengeResponses"]
+    device_verifier = logins[-1].json["DeviceSecretVerifierConfig"]
+    transient_values = (
+        PASSWORD,
+        verifier_proof["PASSWORD_CLAIM_SECRET_BLOCK"],
+        verifier_proof["PASSWORD_CLAIM_SIGNATURE"],
+        device_verifier["PasswordVerifier"],
+        device_verifier["Salt"],
+        *(request.json["Session"] for request in logins[1:-1]),
+        logins[-1].json["AccessToken"],
+    )
+    stored = json_dumps(dict(entry.data))
     assert "password" not in entry.data
-    assert "synthetic-sms-session" not in repr(entry.data)
-    if e2e.backend.sms_code is not None:
-        assert e2e.backend.sms_code not in repr(entry.data)
+    assert not any(value in stored for value in transient_values)
+    if backend.sms_code is not None:
+        assert backend.sms_code not in stored
     assert await _statistics(e2e.hass, _external("consumption"))
+
+
+@pytest.mark.parametrize("backend", [None, "016835"], indirect=True)
+async def test_expired_bearer_refreshes_with_device_key_after_reload(
+    e2e: EndToEnd, freezer: FrozenDateTimeFactory
+) -> None:
+    hass, backend, entry = e2e.hass, e2e.backend, e2e.entry
+    original_bearer = entry.data[CONF_BEARER_TOKEN]
+    expires_at = datetime.fromisoformat(entry.data[CONF_TOKEN_EXPIRES_AT])
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    request_count = len(backend.requests)
+    freezer.move_to(expires_at + timedelta(seconds=1))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await _settle(hass)
+    assert entry.state is ConfigEntryState.LOADED
+
+    renewed_requests = backend.requests[request_count:]
+    (login,) = [r for r in renewed_requests if r.url.host == COGNITO_HOST]
+    assert login.headers["X-Amz-Target"] == COGNITO_TARGET + "InitiateAuth"
+    assert login.json["AuthFlow"] == "REFRESH_TOKEN_AUTH"
+    assert login.json["AuthParameters"] == {"REFRESH_TOKEN": COGNITO_REFRESH, "DEVICE_KEY": COGNITO_DEVICE_KEY}
+    assert backend.refresh_logins == 1
+    bearer = entry.data[CONF_BEARER_TOKEN]
+    assert bearer != original_bearer
+    for operation in ("GetUsageCompare", "getAccountDetailList"):
+        reads = [r for r in renewed_requests if r.operation == operation]
+        assert reads, operation
+        assert {r.headers["authorization"] for r in reads} == {f"Bearer {bearer}"}
+    assert e2e.coordinator.freshness.last_api_error is None
+    assert e2e.coordinator.billing_freshness.last_error is None
+    assert e2e.state("binary_sensor", "reauth_required").state == "off"
+    # This refresh response omits both fields; keep the confirmed pair.
+    assert entry.data[CONF_REFRESH_CREDENTIAL] == COGNITO_REFRESH
+    assert entry.data[CONF_DEVICE_KEY] == COGNITO_DEVICE_KEY
+    await async_wait_recording_done(hass)
 
 
 async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
@@ -493,7 +552,7 @@ async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
         params = request.json["variables"]["params"]
         assert params["accountId"] == ACCOUNT_ID
         assert params["endDate"].endswith(".999Z")
-    # The config flow checks yesterday with its own token.
+    # The config flow checks yesterday before the coordinator starts.
     assert _start(hourly[0]) == "2026-07-21T07:00:00.000Z"
     assert hourly[0].headers["authorization"] == "Bearer SYNTHETIC_APIGEE_TOKEN_1"
     # The first poll comes before the backfill (fork issue 82): its correction
@@ -505,7 +564,7 @@ async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
         "2026-07-22T07:00:00.000Z",
         "2026-07-19T07:00:00.000Z",
     ]
-    assert {r.headers["authorization"] for r in hourly[1:]} == {"Bearer SYNTHETIC_APIGEE_TOKEN_2"}
+    assert {r.headers["authorization"] for r in hourly[1:]} == {"Bearer SYNTHETIC_APIGEE_TOKEN_1"}
     usage = e2e.backend.operations("GetUsageCompare")
     # The DAILY tier runs after every hourly request.
     assert [r.json["variables"]["params"]["displayMode"] for r in usage[-2:]] == ["HOURLY", "DAILY"]
@@ -774,9 +833,9 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     hourly_before = len(backend.usage_requests("HOURLY"))
     await e2e.call("refresh", {"entry_id": entry_id})
     await _settle(hass, lambda: e2e.coordinator.sync_progress.status == "complete")
-    # The sync token is more than 60 s old, so the refresh logs in once.
-    assert backend.refresh_logins == logins + 1
-    assert backend.password_logins == 1
+    # The token predates the 60-second freshness window but has not expired.
+    assert backend.refresh_logins == logins == 0
+    assert backend.srp_logins == 1
     # The correction window again: 07-20, 07-21, 07-22.
     assert len(backend.usage_requests("HOURLY")) == hourly_before + 3
     assert e2e.coordinator.sync_progress.message == "Refresh done"
@@ -844,10 +903,9 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     assert e2e.state("sensor", "energy").state == lifetime
     assert await _statistics(hass, _external("consumption")), "reset_import_checkpoint must not purge history"
 
-    # Still the one login of the user's refresh: the backfill job reuses that
-    # token, which is less than 60 s old.
-    assert backend.refresh_logins == logins + 1
-    assert backend.password_logins == 1
+    # The backfill reused the same unexpired bearer too.
+    assert backend.refresh_logins == logins
+    assert backend.srp_logins == 1
     await async_wait_recording_done(hass)
 
 
@@ -888,11 +946,18 @@ async def test_download_diagnostics(e2e: EndToEnd) -> None:
 
     entry_data = result["config_entry_data"]
     assert "password" not in entry_data
-    for key in ("email", "refresh_credential", "account_id"):
+    for key in ("email", CONF_REFRESH_CREDENTIAL, CONF_DEVICE_KEY, "account_id"):
         assert entry_data[key] == "**REDACTED**", key
     # Serialized the way the download is; no secret survives anywhere in it.
     text = json_dumps(result)
-    for secret in (EMAIL, PASSWORD, "SYNTHETIC_APIGEE_TOKEN", "SYNTHETIC_COGNITO", "SYNTHETIC_ID_TOKEN"):
+    for secret in (
+        EMAIL,
+        PASSWORD,
+        COGNITO_DEVICE_KEY,
+        "SYNTHETIC_APIGEE_TOKEN",
+        "SYNTHETIC_COGNITO",
+        "SYNTHETIC_ID_TOKEN",
+    ):
         assert secret not in text, secret
 
 

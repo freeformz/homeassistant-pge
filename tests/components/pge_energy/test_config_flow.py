@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from custom_components.pge_energy import portal_auth
+from custom_components.pge_energy.auth import PGEAuthManager
 from custom_components.pge_energy.config_flow import (
     STEP_USER_DATA_SCHEMA,
     PGEConfigFlow,
@@ -30,8 +31,10 @@ from custom_components.pge_energy.const import (
     CONF_BILL_PDF_ROLLING_COUNT,
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
     CONF_CORRECTION_WINDOW,
+    CONF_DEVICE_KEY,
     CONF_DOWNLOAD_BILL_PDFS,
     CONF_EMAIL,
+    CONF_ENCRYPTED_PERSON_ID,
     CONF_HISTORY_MODE,
     CONF_HISTORY_START_DATE,
     CONF_HOURLY_BACKFILL_DAYS,
@@ -163,12 +166,13 @@ class TestPGEConfigFlow:
         assert result["errors"]["base"] == "account_not_found"
 
     @pytest.mark.asyncio
-    async def test_non_mfa_setup_saves_refresh_for_the_selected_account(self, fake_account_io):
+    @pytest.mark.parametrize("device_key", [None, "new-device"])
+    async def test_non_mfa_setup_saves_refresh_for_the_selected_account(self, fake_account_io, device_key):
         """A non-default account resolves without MFA when PGE issues a refresh credential."""
         flow, step, _, form_input = _interactive_flow("setup")
         with patch(
             "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
-            AsyncMock(return_value=_successful_login()),
+            AsyncMock(return_value=_successful_login(device_key=device_key)),
         ):
             result = await step(form_input)
 
@@ -178,6 +182,10 @@ class TestPGEConfigFlow:
         assert result["data"][CONF_EMAIL] == form_input[CONF_EMAIL]
         assert result["data"][CONF_BEARER_TOKEN] == "new-token"
         assert result["data"][CONF_REFRESH_CREDENTIAL] == "durable-refresh"
+        if device_key is None:
+            assert CONF_DEVICE_KEY not in result["data"]
+        else:
+            assert result["data"][CONF_DEVICE_KEY] == device_key
         assert CONF_PASSWORD not in result["data"]
         flow.async_set_unique_id.assert_awaited_once_with("pge_account_1071234567")
 
@@ -778,6 +786,7 @@ def _interactive_flow(kind):
         CONF_PASSWORD: "old-password",
         CONF_PASSWORD_REJECTED: True,
         CONF_REFRESH_CREDENTIAL: "old-refresh",
+        CONF_DEVICE_KEY: "old-device",
     }
     form_input = {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "typed-password"}
     if kind == "options":
@@ -800,18 +809,20 @@ def _interactive_flow(kind):
 
     flow.flow_id = "credential-flow"
     flow.hass = MagicMock()
+    flow.hass.data = {}
     flow.hass.config_entries.async_get_known_entry.return_value = entry
     flow.hass.config_entries.async_reload = AsyncMock()
     return flow, credentials, entry, form_input
 
 
-def _successful_login(*, refresh_credential="durable-refresh", account_ids=None):
+def _successful_login(*, refresh_credential="durable-refresh", account_ids=None, device_key=None):
     return PortalAuthResult(
         access_token="new-token",
         encrypted_person_id="enc",
         account_ids=["5551234567", "1071234567"] if account_ids is None else account_ids,
         expires_at=None,
         refresh_credential=refresh_credential,
+        device_key=device_key,
     )
 
 
@@ -875,11 +886,11 @@ async def test_empty_discovery_and_empty_usage_do_not_prove_account_access(kind,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["setup", "reauth", "options"])
-async def test_sms_sign_in_retries_mismatch_then_saves_refresh_only(kind, fake_account_io):
+async def test_sms_sign_in_retries_mismatch_then_saves_bound_refresh(kind, fake_account_io):
     flow, step, entry, form_input = _interactive_flow(kind)
     challenge = SmsMfaRequiredError(username="test-username", session="private-session")
     login = AsyncMock(side_effect=challenge)
-    submit = AsyncMock(side_effect=[InvalidSmsCodeError("mismatch"), _successful_login()])
+    submit = AsyncMock(side_effect=[InvalidSmsCodeError("mismatch"), _successful_login(device_key="new-device")])
     with (
         patch("custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh", login),
         patch("custom_components.pge_energy.config_flow.portal_auth.async_submit_sms_code", submit),
@@ -907,7 +918,7 @@ async def test_sms_sign_in_retries_mismatch_then_saves_refresh_only(kind, fake_a
         result = await flow.async_step_sms_code(leading_zero_code)
 
     login.assert_awaited_once_with(
-        email=form_input[CONF_EMAIL], password=form_input[CONF_PASSWORD], refresh_credential=None
+        email=form_input[CONF_EMAIL], password=form_input[CONF_PASSWORD], refresh_credential=None, use_srp=True
     )
     assert submit.await_args_list == [call(challenge, "999999"), call(challenge, "012345")]
     if kind == "setup":
@@ -928,9 +939,33 @@ async def test_sms_sign_in_retries_mismatch_then_saves_refresh_only(kind, fake_a
     assert saved[CONF_ACCOUNT_ID] == "1071234567"
     assert saved[CONF_EMAIL] == "user@example.com"
     assert saved[CONF_REFRESH_CREDENTIAL] == "durable-refresh"
+    assert saved[CONF_DEVICE_KEY] == "new-device"
+    # Even if the exchange omitted expiry, the newly built manager must use the
+    # interactive bearer rather than require a second login before reading usage.
+    manager = PGEAuthManager(
+        token=saved[CONF_BEARER_TOKEN],
+        email=saved[CONF_EMAIL],
+        encrypted_person_id=saved[CONF_ENCRYPTED_PERSON_ID],
+        account_id=saved[CONF_ACCOUNT_ID],
+        hass=flow.hass,
+    )
+    assert await manager.ensure_valid_token() == "new-token"
     assert CONF_PASSWORD not in saved
     assert "code" not in saved
     assert "session" not in saved
+    assert not any(secret in repr(saved) for secret in ("typed-password", "private-session", "test-username", "012345"))
+
+
+@pytest.mark.parametrize("kind", ["reauth", "options"])
+async def test_unbound_sign_in_replaces_both_parts_of_old_binding(kind, fake_account_io):
+    flow, step, _, form_input = _interactive_flow(kind)
+    with patch.object(portal_auth, "async_login_or_refresh", return_value=_successful_login()):
+        result = await step(form_input)
+
+    assert result["type"] == "abort"
+    saved = flow.hass.config_entries.async_update_entry.call_args.kwargs["data"]
+    assert saved[CONF_REFRESH_CREDENTIAL] == "durable-refresh"
+    assert CONF_DEVICE_KEY not in saved
 
 
 @pytest.mark.asyncio
@@ -944,9 +979,10 @@ async def test_sms_sign_in_retries_mismatch_then_saves_refresh_only(kind, fake_a
         ({"use_different_credentials": True}, None, None),
         ({"code": "012345"}, ExpiredSmsCodeError("expired"), "sms_code_expired"),
         ({"code": "012345"}, PGERateLimitError("throttled"), "rate_limited"),
+        ({"code": "012345"}, portal_auth.DeviceConfirmationError("private-session"), "device_confirmation_failed"),
         ({"code": "012345"}, RuntimeError("echoing secret 012345 and private-session"), "unknown"),
     ],
-    ids=["back", "expired", "throttled", "unexpected"],
+    ids=["back", "expired", "throttled", "device-confirmation", "unexpected"],
 )
 async def test_sms_failure_or_back_discards_challenge(
     kind, credential_step, input_data, provider_error, form_error, caplog
@@ -1007,6 +1043,7 @@ async def test_sign_in_requires_a_refresh_credential(kind, credential_step, use_
     flow.hass.config_entries.async_update_entry.assert_not_called()
     flow.hass.config_entries.async_reload.assert_not_awaited()
     assert entry.data[CONF_REFRESH_CREDENTIAL] == "old-refresh"
+    assert entry.data[CONF_DEVICE_KEY] == "old-device"
 
 
 @pytest.mark.asyncio

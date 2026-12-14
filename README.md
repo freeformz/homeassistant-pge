@@ -17,7 +17,7 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 ## Installation
 
-The version offered matches the latest GitHub Release, e.g. `0.16.1`.
+The version offered matches the latest GitHub Release, e.g. `0.16.2`.
 
 ### Marketplace (recommended)
 
@@ -55,9 +55,12 @@ A new release shows up at the top of the Settings page and under Settings → Sy
    **Settings → Devices & services** or **Configure → Update credentials**. Do not delete the entry to sign in again.
 5. After setup, the first sync downloads history in the background: hourly for the last 365 days, then daily and monthly back to 2019 by default (Configure → Sync settings). The panel's sync pill shows the progress (open it for the full Sync and diagnostics view); it can take a while.
 
-HA stores session tokens, not your password or SMS code. On upgrade, the integration removes any previously
-saved password from the entry. Entries without a refresh token need you to sign in again. Protect your HA
-configuration and backups: [credentials at rest](SECURITY.md#credentials-at-rest).
+**Upgrading from 0.16.1 or earlier?** Restart Home Assistant after updating. If you saw a refresh rejection,
+use **Configure → Update credentials** once, even if the previous SMS code worked. That sign-in registers
+Home Assistant as a device when PGE requests it. It does not request permission to skip MFA.
+
+HA stores session tokens and the confirmed device key, not your password or SMS code.
+Protect your HA configuration and backups: [credentials at rest](SECURITY.md#credentials-at-rest).
 
 Setup validates connectivity with an hourly request for yesterday, then the first sync backfills history.
 
@@ -116,22 +119,26 @@ PGE publishes usage **once overnight**, so a "stuck" latest interval near `01:00
 ```mermaid
 sequenceDiagram
     participant U as User / HA
-    participant C as Cognito<br/>(USER_PASSWORD_AUTH)
+    participant C as Cognito
     participant A as Apigee<br/>(token exchange)
     participant G as GraphQL API<br/>(resolved PGE host)
 
-    U->>C: email + password
+    U->>C: USER_SRP_AUTH and password proof
     opt SMS verification requested
         C-->>U: SMS challenge
         U->>C: User-entered code
     end
     C-->>U: ID and refresh tokens
+    opt New device metadata supplied
+        U->>C: ConfirmDevice using Cognito access token
+        C-->>U: Device confirmed
+    end
     U->>A: ID token
     A-->>U: Bearer token
 
     loop Each poll (Pacific sync clock, default every 4h)
         opt Renewal needed
-            U->>C: REFRESH_TOKEN_AUTH
+            U->>C: REFRESH_TOKEN_AUTH with device key if bound
             C-->>U: New ID token
             U->>A: ID token
             A-->>U: New bearer token
