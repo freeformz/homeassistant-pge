@@ -688,7 +688,16 @@ class TestSmsMfa:
         wrong_code = "000111"
         right_code = "000222"
         mismatch = _mock_session_post([(400, {"__type": "CodeMismatchException", "message": wrong_code})])
-        cognito_ok = (200, {"AuthenticationResult": {"IdToken": "id.jwt.token", "RefreshToken": "new-refresh"}})
+        cognito_ok = (
+            200,
+            {
+                "AuthenticationResult": {
+                    "IdToken": "id.jwt.token",
+                    "RefreshToken": "new-refresh",
+                    "NewDeviceMetadata": {"DeviceKey": "private-device", "DeviceGroupKey": "private-group"},
+                }
+            },
+        )
         discovery = {
             **_DISCOVERY_OK[1]["data"]["getAccountInfo"],
             "accountMeta": {"totalAccounts": 1},
@@ -739,7 +748,19 @@ class TestSmsMfa:
         assert result.account_ids == ["111"]
         assert result.expires_at == datetime.fromtimestamp(1893456000, tz=UTC)
         assert result.refresh_credential == "new-refresh"
-        for secret in (email, password, expected_username, cognito_session, wrong_code, right_code):
+        assert "sign-in device_metadata=True device_key_present=True refresh_present=True" in caplog.text
+        for secret in (
+            email,
+            password,
+            expected_username,
+            cognito_session,
+            wrong_code,
+            right_code,
+            "private-device",
+            "private-group",
+            "id.jwt.token",
+            "new-refresh",
+        ):
             assert secret not in str(pending.value)
             assert secret not in repr(pending.value)
             assert secret not in str(invalid.value)
@@ -827,6 +848,34 @@ async def test_refresh_only_rejected_credential_is_typed() -> None:
     with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGERefreshRejectedError):
         await async_login_or_refresh(email="user@example.com", password=None, refresh_credential="prior-refresh")
     assert _auth_flows(session) == ["REFRESH_TOKEN_AUTH"]
+
+
+@pytest.mark.parametrize(
+    ("message", "category"),
+    [
+        ("Invalid Refresh Token", "invalid_refresh"),
+        ("Refresh Token has expired", "expired"),
+        ("Refresh Token has been revoked", "revoked"),
+        ("Device key not found", "device"),
+        ("Unable to verify secret hash for client", "client_secret"),
+        ("Unrecognized provider detail", "other"),
+    ],
+)
+async def test_refresh_trace_is_opt_in_and_never_echoes_provider_text(message, category, caplog):
+    error = (400, {"__type": "NotAuthorizedException", "message": f"{message} private-sentinel"})
+    for level in (logging.INFO, logging.DEBUG):
+        caplog.clear()
+        caplog.set_level(level, logger="custom_components.pge_energy.portal_auth")
+        session = _mock_session_post([error])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGERefreshRejectedError):
+            await async_login_or_refresh(email="user@example.com", password=None, refresh_credential="private-refresh")
+        assert "private-sentinel" not in caplog.text
+        assert "private-refresh" not in caplog.text
+        assert "user@example.com" not in caplog.text
+        if level == logging.DEBUG:
+            assert f"refresh refused http=400 category={category}" in caplog.text
+        else:
+            assert "PGE auth trace:" not in caplog.text
 
 
 class TestDefinitePasswordReject:

@@ -594,6 +594,11 @@ class PGEAuthManager:
                 if self._is_fresh(self._token.access_token):
                     return self._token.access_token
                 self._raise_if_renewals_paused()
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    expiry = self._token.expires_at
+                    # Forced renewal also accepts legacy entries without a comparable expiry.
+                    due = self.is_token_expired() if expiry and expiry.utcoffset() is not None else "unknown"
+                    _LOGGER.debug("PGE auth trace: renewal forced=%s bearer_due=%s", force, due)
                 await self._async_renew_credential()
                 self._note_login(forced_by_rejection=False)
                 return self._token.access_token

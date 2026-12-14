@@ -216,6 +216,22 @@ class _CognitoForbiddenError(PGEConnectionError):
     """
 
 
+def _refresh_refusal_category(message: str) -> str:
+    """Return only fixed labels. Cognito error text may contain account or device identifiers."""
+    text = message.casefold()
+    if "device" in text:
+        return "device"
+    if "secret_hash" in text or "secret hash" in text:
+        return "client_secret"
+    if "revoked" in text:
+        return "revoked"
+    if "expired" in text:
+        return "expired"
+    if "invalid refresh token" in text:
+        return "invalid_refresh"
+    return "other"
+
+
 def _classify_cognito_error(
     payload: dict[str, Any], *, auth_flow: str, status: int | None = None, responding_to_sms: bool = False
 ) -> None:
@@ -270,6 +286,12 @@ def _classify_cognito_error(
         raise rejected("PGE login rejected (incorrect username or password)")
     if "notauthorized" in combined:
         if auth_flow == COGNITO_REFRESH_FLOW:
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _LOGGER.debug(
+                    "PGE auth trace: refresh refused http=%s category=%s",
+                    status,
+                    _refresh_refusal_category(message),
+                )
             raise PGERefreshRejectedError("PGE refresh credential rejected")
         if responding_to_sms:
             raise PGEAuthenticationError("PGE SMS verification not authorized")
@@ -801,6 +823,14 @@ async def _complete_password_login(
     host_resolver: ApiHostResolver | None = None,
 ) -> PortalAuthResult:
     """Turn a completed password sign-in into an Apigee bearer and account list."""
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        device = auth_result.get("NewDeviceMetadata")
+        _LOGGER.debug(
+            "PGE auth trace: sign-in device_metadata=%s device_key_present=%s refresh_present=%s",
+            isinstance(device, dict),
+            isinstance(device, dict) and bool(device.get("DeviceKey")),
+            bool(auth_result.get("RefreshToken")),
+        )
     id_token = auth_result.get("IdToken")
     refresh_token = auth_result.get("RefreshToken")
     if not isinstance(id_token, str) or not id_token:
@@ -859,6 +889,7 @@ async def _refresh_with_cognito_token(
         raise PGEAuthenticationError("PGE Cognito refresh missing IdToken")
     # RefreshToken is often omitted on REFRESH_TOKEN_AUTH; keep the prior credential.
     new_refresh = auth_result.get("RefreshToken")
+    _LOGGER.debug("PGE auth trace: refresh accepted replacement_present=%s", bool(new_refresh))
     resolver = host_resolver or get_resolver()
     access_token, expires_at, person_id, account_ids = await _exchange_and_discover(session, id_token, resolver)
     return PortalAuthResult(
