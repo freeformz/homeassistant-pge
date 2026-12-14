@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -55,8 +56,17 @@ class TestAccountKeyGeneration:
 
 
 class TestAuthManager:
-    async def test_revoked_refresh_stops_network_renewals_until_reauth(self):
-        manager = PGEAuthManager("expired", "person", "account", email="user@example.com", refresh_credential="refresh")
+    @pytest.mark.parametrize("naive", [False, True])
+    async def test_revoked_refresh_stops_network_renewals_until_reauth(self, caplog, naive):
+        caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.auth")
+        manager = PGEAuthManager(
+            "private-bearer",
+            "person",
+            "account",
+            email="user@example.com",
+            refresh_credential="private-refresh",
+            token_expires_at=datetime.now(None if naive else UTC) + timedelta(minutes=19),
+        )
         login = AsyncMock(side_effect=PGERefreshRejectedError("Revoked"))
         with patch("custom_components.pge_energy.portal_auth.async_login_or_refresh", login):
             with pytest.raises(PGERefreshRejectedError):
@@ -65,7 +75,11 @@ class TestAuthManager:
                 await manager.force_renew()
         login.assert_awaited_once()
         assert login.await_args.kwargs["password"] is None
-        assert login.await_args.kwargs["refresh_credential"] == "refresh"
+        assert login.await_args.kwargs["refresh_credential"] == "private-refresh"
+        due = "unknown" if naive else "False"
+        assert f"PGE auth trace: renewal forced=True bearer_due={due}" in caplog.text
+        for secret in ("private-bearer", "private-refresh", "user@example.com"):
+            assert secret not in caplog.text
 
     def test_init(self):
         mgr = PGEAuthManager("token123", "enc_person", "acct123")
