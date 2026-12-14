@@ -43,10 +43,25 @@ it("shows the last check and pending date without sending a user to GitHub for n
   assert.match(pop.innerHTML, /Sync issue/);
   assert.match(pop.innerHTML, /Unresolved failures.*1/);
   assert.match(pop.innerHTML, /Report this sync issue/);
-  panel._syncByEntry.a = { ...waiting, pending_publication: null };
+  panel._syncByEntry.a = { ...waiting, historical_gaps: 2 };
+  panel._renderSync();
+  assert.match(pop.innerHTML, /Waiting for PGE/);
+  assert.match(pop.innerHTML, /Historical gaps.*2/);
+  assert.doesNotMatch(pop.innerHTML, /Report this sync issue|Sync issue/);
+  panel._syncByEntry.a = { ...waiting, pending_publication: null, historical_gaps: 2 };
   panel._renderSync();
   assert.match(pop.innerHTML, /Synced/);
+  assert.match(pop.innerHTML, /Historical gaps.*2/);
   assert.doesNotMatch(pop.innerHTML, /Waiting for|Unresolved failures|Report this sync issue/);
+});
+
+it("keeps a failed history job informational without hiding a new login failure", () => {
+  const history = { status: "failed", error: "Incomplete days=2 failed=2", historical_gaps: 2, history_only: true };
+  assert.equal(syncHasReportableError(history), false);
+  assert.equal(syncPillState(history).text, "History gaps");
+  assert.equal(syncPillState({ ...history, pending_publication: "2026-12-13" }).text, "Waiting for PGE");
+  assert.equal(syncPillState({ ...history, last_api_error: "Login rejected" }).tone, "critical");
+  assert.equal(syncPillState({ ...history, failed_days: 1 }).tone, "critical");
 });
 
 it("never hides a real failure behind publication lag", () => {

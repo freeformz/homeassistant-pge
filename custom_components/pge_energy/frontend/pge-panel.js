@@ -3722,11 +3722,12 @@ class PgeEnergyPanel extends HTMLElement {
         ${row("Last full success", lastOk || "Not yet")}
         ${row("Last checked", lastChecked)}
         ${row("Unresolved failures", failedDays > 0 ? failedDays : "")}
+        ${row("Historical gaps", sync.historical_gaps > 0 ? sync.historical_gaps : "")}
         ${row("Latest interval", newest)}
         ${row("Detail", sync.pending_publication ? "" : sync.message)}
       </dl>
       ${this._publicationNote(sync)}
-      ${sync.error ? `<p class="error">${this._escape(sync.error)}</p>` : ""}
+      ${sync.error && !sync.history_only ? `<p class="error">${this._escape(sync.error)}</p>` : ""}
       ${
         sync.last_api_error && sync.last_api_error !== sync.error
           ? `<p class="error">${this._escape(sync.last_api_error)}</p>`
@@ -3787,7 +3788,7 @@ class PgeEnergyPanel extends HTMLElement {
         <div class="muted">${this._escape(sync.message || "")}</div>
       ` : ""}
       ${this._publicationNote(sync)}
-      ${sync.error ? `<div class="error">${this._escape(sync.error)}</div>` : ""}
+      ${sync.error && !sync.history_only ? `<div class="error">${this._escape(sync.error)}</div>` : ""}
       <div class="sync-row">
         <button class="btn" type="button" id="btn-refresh">Refresh</button>
         <button class="btn secondary" type="button" id="btn-backfill">Backfill</button>
@@ -7192,6 +7193,11 @@ class PgeEnergyPanel extends HTMLElement {
         ${
           syncUnresolvedFailures(sync) > 0
             ? `<div class="entity-row"><span>Unresolved failures</span><strong>${syncUnresolvedFailures(sync)}</strong></div>`
+            : ""
+        }
+        ${
+          sync.historical_gaps > 0
+            ? `<div class="entity-row"><span>Historical gaps</span><strong>${this._escape(sync.historical_gaps)}</strong></div>`
             : ""
         }
         <div class="entity-row"><span>Sync phase</span><strong>${this._escape(sync.phase || "—")}</strong></div>

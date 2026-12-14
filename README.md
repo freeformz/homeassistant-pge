@@ -798,7 +798,7 @@ The `not_from` and `not_to` lines skip the state changes of a restart or reload,
 
 Four entities summarize the state for conditions and dashboards; they exist whatever the options, stay available when polls fail, and are listed under [Sensors & statistics](#sensors--statistics): **Alerts**, **Sync problem**, **Reauthentication required** and **Failed days**.
 
-On `/pge`, **Waiting for PGE** means yesterday's hours haven't all arrived. Home Assistant keeps what it has and checks again automatically. **Last checked** is the most recent poll since startup, even when only part of the day was available. **Last full success** is the last complete usage poll. A separate failure takes priority and shows **Sync issue**.
+On `/pge`, **Waiting for PGE** means yesterday's hours haven't all arrived. Home Assistant keeps what it has and checks again automatically. **Last checked** records a completed usage check, including partial results, not a failed login or a rate-limited attempt. **Last full success** records a complete correction window. A current failure takes priority and shows **Sync issue**. Older unresolved dates appear separately as **Historical gaps**, not a current outage.
 
 A poll can retry one failed date older than the correction window, rotating through dates still in your hourly history range. A date stays outstanding until the import succeeds. For older history, use `pge_energy.retry_failed_ranges` or a history sync.
 

@@ -323,6 +323,9 @@ async def test_retry_failed_ranges_stops_at_first_auth_error(monkeypatch):
 
     assert fetch.await_count == 1
     assert coord.import_store.failed_local_dates == days
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+    assert coord.import_store.alert_state.auth.count == 1
+    assert coord.import_store.alert_state.usage.count == 0
 
 
 @pytest.mark.asyncio

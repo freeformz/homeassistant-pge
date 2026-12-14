@@ -2576,11 +2576,9 @@ export function syncUnresolvedFailures(status = {}) {
 export function syncHasReportableError(status = {}) {
   const state = String(status.status || "");
   return Boolean(
-    status.error ||
-      status.last_api_error ||
-      state === "error" ||
-      state === "failed" ||
-      syncUnresolvedFailures(status) > 0,
+    status.last_api_error ||
+      syncUnresolvedFailures(status) > 0 ||
+      (!status.history_only && (status.error || state === "error" || state === "failed")),
   );
 }
 
@@ -2739,6 +2737,7 @@ export function syncPillState(status = {}) {
   }
   if (state === "refreshing") return { tone: "warn", text: "Refreshing" };
   if (status.pending_publication) return { tone: "warn", text: "Waiting for PGE" };
+  if (status.history_only) return { tone: "warn", text: "History gaps" };
   if (state === "complete") return { tone: "good", text: "Synced" };
   return { tone: "warn", text: state === "idle" ? "Sync status" : state };
 }

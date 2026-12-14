@@ -502,7 +502,12 @@ async def async_retry_failed_ranges(
         try:
             _, intervals = await async_fetch_hourly_day(coordinator, day)
         except BACKFILL_STOP_ERRORS as exc:
+            if only_day is not None:
+                # The enclosing poll must handle reauth and cooldowns, not report a successful poll.
+                raise
             _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, type(exc).__name__)
+            if isinstance(exc, PGEAuthenticationError) and not coordinator.retired:
+                await coordinator.async_note_retry_auth_error(exc)
             return
         if coordinator.retired:
             return
@@ -1097,7 +1102,8 @@ async def async_backfill_range(
         await coordinator.async_persist_sync_progress()
     else:
         failed_in_job = store.unresolved_dates() & in_job
-        message = f"Incomplete days={len(remaining)} failed={len(failed_in_job)}"
+        incomplete_count = len(remaining) - int(store.pending_publication in in_job)
+        message = f"Incomplete days={incomplete_count} failed={len(failed_in_job)}"
         if daily_report.deferred:
             message += "; daily import deferred"
         coordinator.fail_sync_job(message)
