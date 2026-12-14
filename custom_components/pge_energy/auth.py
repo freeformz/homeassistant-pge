@@ -37,6 +37,7 @@ from .exceptions import (
     PGELoginConnectionError,
     PGEPasswordRejectedError,
     PGERateLimitError,
+    PGERefreshRejectedError,
     PGETokenRejectedError,
 )
 from .models import PGEAccount, PGEIdentity, PGEToken
@@ -225,7 +226,7 @@ class PGEAuthManager:
     Design assumption: Apigee bearer tokens expire frequently — often within a
     single sync/backfill job. Credential mode therefore:
 
-    1. Prefers email/password login when a password is stored
+    1. HA supplies only a refresh credential. An explicit CLI login may supply a password.
     2. Proactively renews when expiry is near; a token with no known expiry
        is assumed to live ``TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS`` from when
        this process obtained it
@@ -269,6 +270,7 @@ class PGEAuthManager:
         self._email = email
         self._password = password
         self._refresh_credential = refresh_credential
+        self._refresh_rejected = False
         # Set once PGE definitely rejected the stored password. Renewals then
         # use only the refresh credential until new credentials are saved,
         # which builds a new manager with this False.
@@ -423,7 +425,7 @@ class PGEAuthManager:
         return self._password_rejected
 
     def persistable_auth_data(self) -> dict[str, Any]:
-        """Return renewal fields. The current entry owns the password and may have a newer one."""
+        """Return renewal fields, never interactive sign-in secrets."""
         data: dict[str, Any] = {
             CONF_BEARER_TOKEN: self._token.access_token,
             CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
@@ -640,15 +642,13 @@ class PGEAuthManager:
             _LOGGER.debug("Could not persist the PGE password reject: %s", type(exc).__name__)
 
     async def _async_renew_credential(self) -> None:
-        """Renew access token using stored email/password (preferred) or refresh.
-
-        After a definite password reject the password is not sent again: it
-        cannot succeed, and every wrong attempt counts toward Cognito's
-        password lockout for the owner's account.
-        """
+        """Renew once under the login lock; a new login replaces the manager."""
         from . import portal_auth
 
         self._raise_if_cognito_rate_limited()
+
+        if self._refresh_rejected:
+            raise PGERefreshRejectedError("PGE refresh credential rejected")
 
         password = None if self._password_rejected else self._password
         if not password and not self._refresh_credential:
@@ -674,6 +674,10 @@ class PGEAuthManager:
             )
         except PGERateLimitError as exc:
             self.mark_cognito_rate_limited(exc.retry_after, service=exc.service)
+            raise
+        except PGERefreshRejectedError:
+            # Concurrent usage and billing requests must not retry the same revoked session.
+            self._refresh_rejected = True
             raise
         except PGEPasswordRejectedError:
             self._remember_password_rejected()

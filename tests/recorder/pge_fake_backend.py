@@ -209,6 +209,8 @@ class FakePgeBackend:
     unmatched: list[str] = field(default_factory=list)
     password_logins: int = 0
     refresh_logins: int = 0
+    sms_code: str | None = None
+    sms_verifications: int = 0
     probes: int = 0
     ptr_events: list[dict[str, Any]] = field(
         default_factory=lambda: [
@@ -327,10 +329,20 @@ class FakePgeBackend:
         body = req.json or {}
         target = req.headers.get("X-Amz-Target")
         params = body.get("AuthParameters") or {}
-        if target != "AWSCognitoIdentityProviderService.InitiateAuth" or body.get("ClientId") != COGNITO_CLIENT_ID:
+        if body.get("ClientId") != COGNITO_CLIENT_ID:
             return _json(req, {"__type": "InvalidParameterException", "message": "bad request"}, status=400)
         flow = body.get("AuthFlow")
-        if flow == "USER_PASSWORD_AUTH":
+        if target == "AWSCognitoIdentityProviderService.RespondToAuthChallenge":
+            answers = body["ChallengeResponses"]
+            assert self.sms_code is not None and body["ChallengeName"] == "SMS_MFA"
+            assert body["Session"] == "synthetic-sms-session"
+            assert answers["USERNAME"] == "synthetic-user-id"
+            if answers.get("SMS_MFA_CODE") != self.sms_code:
+                return _json(req, {"__type": "CodeMismatchException"}, status=400)
+            self.sms_verifications += 1
+        elif target != "AWSCognitoIdentityProviderService.InitiateAuth":
+            return _json(req, {"__type": "InvalidParameterException"}, status=400)
+        elif flow == "USER_PASSWORD_AUTH":
             self.password_logins += 1
             if params.get("USERNAME") != self.email or params.get("PASSWORD") != self.password:
                 return _json(
@@ -339,7 +351,17 @@ class FakePgeBackend:
                     status=400,
                     content_type="application/x-amz-json-1.1",
                 )
+            if self.sms_code is not None:
+                return _json(
+                    req,
+                    {
+                        "ChallengeName": "SMS_MFA",
+                        "Session": "synthetic-sms-session",
+                        "ChallengeParameters": {"USER_ID_FOR_SRP": "synthetic-user-id"},
+                    },
+                )
         elif flow == "REFRESH_TOKEN_AUTH":
+            assert params == {"REFRESH_TOKEN": "SYNTHETIC_COGNITO_REFRESH"}
             self.refresh_logins += 1
         else:
             return _json(req, {"__type": "InvalidParameterException", "message": "bad flow"}, status=400)

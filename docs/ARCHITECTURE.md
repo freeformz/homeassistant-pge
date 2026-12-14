@@ -37,7 +37,7 @@ flowchart TD
 
 ## Trust Boundaries
 
-1. **PGE Portal** (external): Login + GraphQL. MFA/CAPTCHA unsupported.
+1. **PGE Portal** (external): Login with optional SMS verification + GraphQL. CAPTCHA unsupported.
 2. **Home Assistant** (trusted): Config entry storage, Store for backfill state, recorder.
 3. **Stable `account_key`**: New installs derive an opaque key from the PGE account number so delete/re-add keeps the same `pge_energy:<account_key>_*` statistic ids. Persisted keys survive person-ID/token rotation and are never recomputed from renewable secrets. Entry removal clears that entry's external statistics (see [#10](https://github.com/spencerthayer/homeassistant-pge/issues/10)), so a re-added entry downloads the history again as far as its sync settings ask; the same ids only keep Energy dashboard sources attached. Removal also deletes the entry's import Store (`store.async_remove_import_state`, after any write still running, under the per-entry write lock) and, when no other non-ignored entry is left, the domain panel Store `pge_energy.panel`. Bill PDF files stay on disk.
 4. **Local CLI / UAT**: Optional `.env` + packaged CLI (`docs/LIVE_TESTING.md`); HA owner login is separate from PGE portal credentials.
@@ -47,12 +47,13 @@ flowchart TD
 ### Authentication (production)
 
 1. Setup collects **email + password + account number** (required). Same login may create multiple entries with different account numbers; separate logins each get their own entry.
-2. `portal_auth` login (Cognito `USER_PASSWORD_AUTH` → Apigee bearer → `getAccountInfo` defaults merged with `getAccountDetailList` ACTIVE accounts, gated on `accountMeta.totalAccounts`); match the entered account number to discovered accounts (exact or digits-only).
-3. Validate with HOURLY yesterday `GetUsageCompare`; persist email, renewal secret (or password fallback), account id, person id, and a stable `account_key` derived from the account number. Best-effort AccountDetail discovery also persists encrypted account / premise / SA ids for programs and ledger. Entry unique id is account-scoped (`pge_account_<id>`). Title/device name: `PGE <accountnum>` (entity ids use the account number; Energy statistic ids use `account_key`).
-4. Keep access token in memory; renew under async lock before GraphQL calls (skew before expiry; forced 401 renew+retry on credential mode). Tokens are short-lived — password/refresh re-login may run nearly every sync.
-5. Cognito `TooManyRequests` / “Password attempts exceeded” → `PGERateLimitError` with a shared per-email cooldown (no further InitiateAuth while cooling down; no password→refresh amplify; soft-fail retains sensors without reauth UI). Concurrent `force_renew` waiters coalesce onto one login. See [`AUTH_DISCOVERY.md`](AUTH_DISCOVERY.md).
-6. Setup and options still reject MFA and CAPTCHA. A runtime poll that hits CAPTCHA stops that attempt, keeps downloaded usage and billing, and does not open a password reauth flow; with nothing retained it raises `UpdateFailed`, not `ConfigEntryAuthFailed`. MFA on a poll still raises `ConfigEntryAuthFailed`, including a usage 401 whose renewal returns MFA while another job holds the login. That path does not open Update credentials through the password soft-fail. Ordinary credential failures request one reauth flow until a successful token resets that debounce; a token from the refresh credential does not reset it while a definite password reject is remembered (see [`AUTH_DISCOVERY.md`](AUTH_DISCOVERY.md), Rejected password). The poll log includes the safe cause and exception class. Usage GraphQL authentication, authorization, and other errors use a fixed category and do not copy server text. This does not add CAPTCHA support and does not identify an earlier outage as a challenge. Manual bearer-token paste is removed (legacy `auth_mode=manual_token` entries may still load until reauth upgrades them).
-7. Options → **Update credentials** re-runs login; account number / `account_key` / statistic IDs stay fixed. Reauth is email/password only.
+2. Cognito either authenticates immediately or requests an SMS code. Only the interactive flow can
+   answer that challenge. Exchange the resulting ID token for a PGE bearer and check account access.
+3. Validate yesterday's usage before setup. Keep the account key stable across **Update credentials**
+   and reauthentication. Save tokens and identifiers, never the password, SMS code or pending challenge.
+4. HA background tasks renew with the refresh credential under the auth manager's lock. Expired or revoked
+   sessions require interactive sign-in. A network failure, throttle or CAPTCHA is not a password rejection.
+   See [Auth discovery](AUTH_DISCOVERY.md) for cooldowns and failure handling.
 
 ### Options / Configure
 
@@ -204,4 +205,4 @@ Mean billing series (account balance / amount due / last payment / bill period a
 - [`LIVE_TESTING.md`](LIVE_TESTING.md) — CLI probes and maintainer UAT
 - [`DATA_CONTRACT.md`](DATA_CONTRACT.md) — GraphQL shapes and retention
 - [`../SECURITY.md`](../SECURITY.md) — Credential storage and redaction
-- Auth: Cognito + Apigee hybrid email/password in `portal_auth.py` (MFA/CAPTCHA fail closed)
+- Auth: Cognito + Apigee in `portal_auth.py`, including interactive SMS verification.

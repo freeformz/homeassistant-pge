@@ -6,7 +6,8 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 > **Not Pacific Gas & Electric (PG&E).** This is for [Portland General Electric](https://portlandgeneral.com/) in Oregon. It does **not** work with California PG&E / Opower integrations.
 >
-> **Unsupported / unofficial:** MFA- and CAPTCHA-enabled PGE accounts are not supported (fail closed). The portal API is unofficial and may change without notice. Not affiliated with or endorsed by Portland General Electric.
+> **Unofficial:** This fork supports interactive SMS verification in Home Assistant. CAPTCHA, device attestation and
+> other verification methods are not supported. The portal API may change without notice. Not affiliated with PGE.
 
 **Supported on Home Assistant 2026.11 and later.** Older versions down to 2026.7.0 may still install and work, but they are not tested or supported.
 
@@ -16,14 +17,14 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 ## Installation
 
-The version offered matches the latest GitHub Release, e.g. `0.15.1`.
+The version offered matches the latest GitHub Release, e.g. `0.16.0`.
 
 ### Marketplace (recommended)
 
 From Home Assistant 2026.11, HACS is built in as the Marketplace.
 
 1. Settings → **Marketplace** → **Add from link** (upper-right corner). The Marketplace asks you to connect GitHub if you have not done so yet; keep it connected, because the Marketplace looks for new releases of this repository only while GitHub is connected (see [Updating](#updating)).
-2. Under **GitHub link**, enter `https://github.com/ascasso/homeassistant-pge` and select **Add**. If it asks for a **Type**, choose **Integration** and select **Add** again.
+2. Under **GitHub link**, enter `https://github.com/freeformz/homeassistant-pge` and select **Add**. If it asks for a **Type**, choose **Integration** and select **Add** again.
 3. Open **Portland General Electric Energy Usage**, select **Install**, review the version in the dialog, and select **Install** again.
 4. The integration setup page opens when the installation is complete. If a repair under Settings → System → Repairs asks for a restart, restart Home Assistant first.
 
@@ -48,11 +49,15 @@ A new release shows up at the top of the Settings page and under Settings → Sy
 
 1. Settings → Devices & Services → **Add Integration** → _Portland General Electric Energy Usage_.
 2. Enter PGE **email**, **password**, and **account number** (one entry per account).
-3. The same login can own multiple entries with different account numbers; each login's password is stored in that entry.
-4. **MFA-enabled PGE accounts are not supported** — if PGE requires MFA or CAPTCHA, setup fails closed.
+3. If PGE texts you a verification code, enter all six digits, including leading zeroes, in Home Assistant.
+   If the challenge expires, start sign-in again. Enter codes only in the sign-in form, never in a message or a log.
+4. PGE must issue a refresh token. When it expires or is revoked, use the reauthentication prompt under
+   **Settings → Devices & services** or **Configure → Update credentials**. Do not delete the entry to sign in again.
 5. After setup, the first sync downloads history in the background: hourly for the last 365 days, then daily and monthly back to 2019 by default (Configure → Sync settings). The panel's sync pill shows the progress (open it for the full Sync and diagnostics view); it can take a while.
 
-The PGE email, password and refresh token are stored unencrypted in Home Assistant's config entry file (`.storage/core.config_entries`), which is part of every Home Assistant backup. Keep backups encrypted and use a PGE password you use nowhere else. The integration cannot answer MFA, so the PGE account must have MFA off, and the password alone opens it. Details: [SECURITY.md](SECURITY.md#credentials-at-rest).
+HA stores session tokens, not your password or SMS code. On upgrade, the integration removes any previously
+saved password from the entry. Entries without a refresh token need you to sign in again. Protect your HA
+configuration and backups: [credentials at rest](SECURITY.md#credentials-at-rest).
 
 Setup validates connectivity with an hourly request for yesterday, then the first sync backfills history.
 
@@ -97,7 +102,7 @@ _Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plu
 ![Multiple accounts — one login, one independent entry per account number](./assets/readme/multi-account.svg)
 
 - **Solar / net-metering** — signed HOURLY grid import/export split into `_consumption` / `_return` (and `_cost` / `_compensation`) for the Energy dashboard and panel.
-- **Unattended login** — PGE email/password (Cognito → Apigee), stored locally with automatic token renewal; rate limits soft-fail instead of locking your account.
+- **Background sync** uses the refresh token. Scheduled polls never submit a password or request another SMS.
 - **Resilient by default** — auth or sync failures keep your last-known sensors and recorder history; long backfills self-heal on stall; sync status always reaches a terminal state.
 
 ## How it works
@@ -116,22 +121,26 @@ sequenceDiagram
     participant G as GraphQL API<br/>(resolved PGE host)
 
     U->>C: email + password
-    C-->>A: access token + encrypted IDs
+    opt SMS verification requested
+        C-->>U: SMS challenge
+        U->>C: User-entered code
+    end
+    C-->>U: ID and refresh tokens
+    U->>A: ID token
     A-->>U: Bearer token
 
     loop Each poll (Pacific sync clock, default every 4h)
-        U->>A: ensure_valid_token()
-        alt token expired
-            A->>C: USER_PASSWORD_AUTH again
-            Note over A,C: REFRESH_TOKEN_AUTH only when Cognito refuses the password
-            C-->>A: new token
+        opt Renewal needed
+            U->>C: REFRESH_TOKEN_AUTH
+            C-->>U: New ID token
+            U->>A: ID token
+            A-->>U: New bearer token
         end
-        A->>G: Bearer + headers
-        G-->>A: JSON response
-        A-->>U: parsed intervals / billing
+        U->>G: Bearer + headers
+        G-->>U: Usage and billing
     end
 
-    Note over U,G: MFA / CAPTCHA → fail closed<br/>Rate limit → soft-fail with cooldown<br/>401 → force renew once, then fail
+    Note over U,G: Session rejected → interactive sign-in<br/>Rate limit → cooldown<br/>401 → renew once
 ```
 
 ### Data extraction pipeline
@@ -818,7 +827,7 @@ Settings → Devices & Services → PGE Energy → **Configure** (from any accou
 
 - **Sync settings** — polling (value + minutes/hours/days unit, default **every 4 hours**), **Sync clock** (Pacific, default **12:00 AM**), correction window (default 7 days), history mode/start, hourly history days (default 365), auto backfill (default on), **Import cost statistics** and **Include diagnostic sensors** (both default on), **Import billing & programs** (default on), **Download bill PDFs** (default off) with the PDF form (detailed or simplified) and file retention (latest by default, all imported bills, or a rolling count of 12 by default), **Time of Day rates** (optional overrides for the rates shipped with the release, in USD/kWh), backfill concurrency, **API host** (see [Troubleshooting](#troubleshooting)), and the default-off diagnostic capture below.
 - **Panel** — integration-wide chrome for `/pge`: show in sidebar (default on), sidebar title (default `PGE`), icon (default `mdi:transmission-tower`), admin-only (default on), default landing section (default At a glance). Sidebar _order_ stays with Home Assistant's sidebar editor / [Browser Mod](https://github.com/thomasloven/hass-browser_mod).
-- **Update credentials** — email/password only; the account number is read-only and statistic IDs are unchanged.
+- **Update credentials** — sign in, including SMS verification if requested. The account number and statistic IDs stay fixed.
 - **Manual sync** — force **Refresh now** or **Backfill missing history** (uses your Sync settings). Stays available when the sidebar link is hidden.
 
 Details: [`docs/HA_SETTINGS_HISTORY.md`](docs/HA_SETTINGS_HISTORY.md).
@@ -866,7 +875,7 @@ Time of Day and Basic rates ship with integration releases, in an effective-date
 
 ## Known limitations
 
-- **MFA / CAPTCHA accounts are unsupported** by design (fail closed).
+- SMS verification requires interaction. CAPTCHA and other unsupported challenges stop sign-in.
 - Cognito login throttle / temporary password lockout is rate-limited with a shared per-email cooldown and soft-failed — the integration never hammers `InitiateAuth`.
 - **PGE publishes once overnight.** Hourly intervals for a Pacific day appear after midnight; a stuck `Latest available interval` near `01:00` PT during the day is expected. Polling is 4-hourly on a Pacific clock grid by default.
 - Hourly day responses include a +1 boundary hour at `day_end`; the integration clips to `[day_start, day_end)`.

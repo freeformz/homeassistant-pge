@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 
-from custom_components.pge_energy.api_host import ApiHostResolver
+from custom_components.pge_energy.api_host import ApiHostResolver, graphql_url, token_exchange_url
 from custom_components.pge_energy.const import PGE_API_HOSTS
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -16,8 +16,14 @@ from custom_components.pge_energy.exceptions import (
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
     PGERateLimitError,
+    PGERefreshRejectedError,
 )
 from custom_components.pge_energy.portal_auth import (
+    COGNITO_CLIENT_ID,
+    COGNITO_URL,
+    ExpiredSmsCodeError,
+    InvalidSmsCodeError,
+    SmsMfaRequiredError,
     _classify_cognito_error,
     _cognito_initiate_auth,
     _extract_accounts,
@@ -25,6 +31,7 @@ from custom_components.pge_energy.portal_auth import (
     _merge_account_ids,
     _total_accounts_from_meta,
     async_login_or_refresh,
+    async_submit_sms_code,
     classify_challenge,
 )
 
@@ -98,6 +105,7 @@ def _mock_session_post(responses: list[tuple[int, dict]]):
 
     class _Resp:
         def __init__(self, status: int, payload: dict):
+            self.headers: dict[str, str] = {}
             self.status = status
             self._payload = payload
 
@@ -654,6 +662,171 @@ def _auth_flows(session) -> list[str]:
         for call in session.post.call_args_list
         if "AuthFlow" in (call.kwargs.get("json") or {})
     ]
+
+
+class TestSmsMfa:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("parameters", "expected_username"),
+        [
+            ({"USERNAME": "canonical-user", "USER_ID_FOR_SRP": "srp-user"}, "canonical-user"),
+            ({"USER_ID_FOR_SRP": "srp-user"}, "srp-user"),
+            (None, "user@example.com"),
+        ],
+        ids=["canonical-username", "srp-username", "sign-in-alias"],
+    )
+    async def test_code_retry_preserves_the_session_and_completes_login(
+        self, parameters: dict[str, str] | None, expected_username: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        email = "user@example.com"
+        password = "mfa-test-password"
+        cognito_session = "original-cognito-session"
+        payload: dict[str, object] = {"ChallengeName": "SMS_MFA", "Session": cognito_session}
+        if parameters is not None:
+            payload["ChallengeParameters"] = parameters
+        initiation = _mock_session_post([(200, payload)])
+        wrong_code = "000111"
+        right_code = "000222"
+        mismatch = _mock_session_post([(400, {"__type": "CodeMismatchException", "message": wrong_code})])
+        cognito_ok = (200, {"AuthenticationResult": {"IdToken": "id.jwt.token", "RefreshToken": "new-refresh"}})
+        discovery = {
+            **_DISCOVERY_OK[1]["data"]["getAccountInfo"],
+            "accountMeta": {"totalAccounts": 1},
+        }
+        success = _mock_session_post([cognito_ok, _APIGEE_OK, (200, {"data": {"getAccountInfo": discovery}})])
+        origin = PGE_API_HOSTS[0]
+        resolver = ApiHostResolver(origins=(origin,))
+        resolver.mark_success(origin, reason="test host already verified")
+
+        caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.portal_auth")
+        with (
+            patch(_CLIENT_SESSION, side_effect=[initiation, mismatch, success]),
+            patch("custom_components.pge_energy.portal_auth.get_resolver", return_value=resolver),
+        ):
+            with pytest.raises(SmsMfaRequiredError) as pending:
+                await async_login_or_refresh(email=email, password=password, refresh_credential=None)
+            initiation.__aexit__.assert_awaited_once()
+
+            with pytest.raises(InvalidSmsCodeError) as invalid:
+                await async_submit_sms_code(pending.value, wrong_code)
+            result = await async_submit_sms_code(pending.value, right_code)
+
+        assert _auth_flows(initiation) == ["USER_PASSWORD_AUTH"]
+        assert initiation.post.call_count == 1
+        assert mismatch.post.call_count == 1
+        response_target = "AWSCognitoIdentityProviderService.RespondToAuthChallenge"
+        for request, code in (
+            (mismatch.post.call_args, wrong_code),
+            (success.post.call_args_list[0], right_code),
+        ):
+            assert request.args == (COGNITO_URL,)
+            assert request.kwargs["headers"]["X-Amz-Target"] == response_target
+            assert request.kwargs["allow_redirects"] is False
+            assert request.kwargs["json"] == {
+                "ChallengeName": "SMS_MFA",
+                "ChallengeResponses": {"USERNAME": expected_username, "SMS_MFA_CODE": code},
+                "ClientId": COGNITO_CLIENT_ID,
+                "Session": cognito_session,
+            }
+        exchange, discover = success.post.call_args_list[1:]
+        assert exchange.args == (token_exchange_url(origin),)
+        assert exchange.kwargs["headers"]["idp_access_token"] == "id.jwt.token"
+        assert discover.args == (graphql_url(origin),)
+        assert discover.kwargs["json"]["operationName"] == "getAccountInfo"
+        assert discover.kwargs["headers"]["Authorization"] == "Bearer apigee-from-refresh"
+        assert result.access_token == "apigee-from-refresh"
+        assert result.encrypted_person_id == "enc-person"
+        assert result.account_ids == ["111"]
+        assert result.expires_at == datetime.fromtimestamp(1893456000, tz=UTC)
+        assert result.refresh_credential == "new-refresh"
+        for secret in (email, password, expected_username, cognito_session, wrong_code, right_code):
+            assert secret not in str(pending.value)
+            assert secret not in repr(pending.value)
+            assert secret not in str(invalid.value)
+            assert secret not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("payload", "password", "refresh"),
+        [
+            ({"ChallengeName": "SMS_MFA"}, "secret", None),
+            ({"ChallengeName": "SMS_MFA", "Session": []}, "secret", None),
+            ({"ChallengeName": "SMS_MFA", "Session": "  "}, "secret", None),
+            ({"ChallengeName": "SMS_MFA", "Session": "sms-session"}, None, "refresh"),
+            ({"ChallengeName": "SMS_MFA", "Session": "sms-session"}, "secret", "refresh"),
+            ({"ChallengeName": "SMS_OTP", "Session": "sms-session"}, "secret", None),
+        ],
+        ids=["missing-session", "malformed-session", "blank-session", "refresh", "background-password", "passwordless"],
+    )
+    async def test_does_not_offer_sms_step_for_unusable_or_noninteractive_challenges(
+        self, payload: dict, password: str | None, refresh: str | None
+    ) -> None:
+        session = _mock_session_post([(200, payload)])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEMfaUnsupportedError) as caught:
+            await async_login_or_refresh(email="user@example.com", password=password, refresh_credential=refresh)
+        assert not isinstance(caught.value, SmsMfaRequiredError)
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH" if password else "REFRESH_TOKEN_AUTH"]
+        assert session.post.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ((400, {"__type": "cognito#ExpiredCodeException"}), ExpiredSmsCodeError),
+            (
+                (400, {"__type": "NotAuthorizedException", "message": "Session expired"}),
+                ExpiredSmsCodeError,
+            ),
+            (
+                (400, {"__type": "NotAuthorizedException", "message": "Invalid session for the user"}),
+                ExpiredSmsCodeError,
+            ),
+            ((400, {"__type": "NotAuthorizedException", "message": "User is disabled."}), PGEAuthenticationError),
+            ((400, {"__type": "TooManyRequestsException"}), PGERateLimitError),
+            ((429, {}), PGERateLimitError),
+            ((503, {}), PGEConnectionError),
+            ((200, {"ChallengeName": "SOFTWARE_TOKEN_MFA"}), PGEMfaUnsupportedError),
+        ],
+        ids=[
+            "expired-code",
+            "expired-session",
+            "invalid-session",
+            "disabled",
+            "cognito-limit",
+            "http-limit",
+            "outage",
+            "unsupported",
+        ],
+    )
+    async def test_submit_error_types_without_retry(
+        self, response: tuple[int, dict], expected: type[Exception]
+    ) -> None:
+        session = _mock_session_post([response])
+        challenge = SmsMfaRequiredError(username="cognito-user", session="sms-session")
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(expected) as caught:
+            await async_submit_sms_code(challenge, "000222")
+        if expected is PGEAuthenticationError:
+            assert type(caught.value) is PGEAuthenticationError
+        if isinstance(caught.value, PGERateLimitError):
+            assert caught.value.service == "Cognito"
+        assert session.post.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_submit_connection_error_does_not_retry_the_code(self) -> None:
+        session = _mock_session_post([])
+        session.post.side_effect = aiohttp.ServerDisconnectedError()
+        challenge = SmsMfaRequiredError(username="cognito-user", session="sms-session")
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEConnectionError):
+            await async_submit_sms_code(challenge, "000222")
+        assert session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_only_rejected_credential_is_typed() -> None:
+    session = _mock_session_post([_INVALID_REFRESH])
+    with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGERefreshRejectedError):
+        await async_login_or_refresh(email="user@example.com", password=None, refresh_credential="prior-refresh")
+    assert _auth_flows(session) == ["REFRESH_TOKEN_AUTH"]
 
 
 class TestDefinitePasswordReject:

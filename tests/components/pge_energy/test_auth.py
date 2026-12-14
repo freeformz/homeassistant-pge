@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -12,7 +13,7 @@ from custom_components.pge_energy.auth import (
     set_shared_cognito_rate_limit_until,
 )
 from custom_components.pge_energy.const import LOGIN_BUDGET_DATA_KEY
-from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGERateLimitError
+from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGERateLimitError, PGERefreshRejectedError
 
 
 class TestAccountKeyGeneration:
@@ -54,6 +55,18 @@ class TestAccountKeyGeneration:
 
 
 class TestAuthManager:
+    async def test_revoked_refresh_stops_network_renewals_until_reauth(self):
+        manager = PGEAuthManager("expired", "person", "account", email="user@example.com", refresh_credential="refresh")
+        login = AsyncMock(side_effect=PGERefreshRejectedError("Revoked"))
+        with patch("custom_components.pge_energy.portal_auth.async_login_or_refresh", login):
+            with pytest.raises(PGERefreshRejectedError):
+                await manager.ensure_valid_token(force=True)
+            with pytest.raises(PGERefreshRejectedError):
+                await manager.force_renew()
+        login.assert_awaited_once()
+        assert login.await_args.kwargs["password"] is None
+        assert login.await_args.kwargs["refresh_credential"] == "refresh"
+
     def test_init(self):
         mgr = PGEAuthManager("token123", "enc_person", "acct123")
         assert mgr.access_token == "token123"

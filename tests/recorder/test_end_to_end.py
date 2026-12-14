@@ -192,13 +192,14 @@ def hass_config_dir(hass_tmp_config_dir: str) -> str:
 
 
 @pytest.fixture
-def backend() -> FakePgeBackend:
+def backend(request: pytest.FixtureRequest) -> FakePgeBackend:
     return FakePgeBackend(
         email=EMAIL,
         password=PASSWORD,
         account_id=ACCOUNT_ID,
         published_end=PUBLISHED_END,
         service_start=date(2026, 1, 1),
+        sms_code=getattr(request, "param", None),
     )
 
 
@@ -317,6 +318,11 @@ async def e2e(
                 result["flow_id"],
                 {"email": EMAIL, "password": PASSWORD, "account_id": ACCOUNT_ID},
             )
+            if backend.sms_code is not None:
+                assert result["type"] is FlowResultType.FORM
+                assert result["step_id"] == "sms_code"
+                assert backend.password_logins == 1 and not backend.usage_requests("HOURLY")
+                result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": backend.sms_code})
         finally:
             unsub()
         assert result["type"] is FlowResultType.CREATE_ENTRY, result
@@ -443,6 +449,7 @@ def _start(request: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", [None, "016835"], indirect=True)
 async def test_config_flow_logs_in_and_creates_the_entry(e2e: EndToEnd) -> None:
     entry = e2e.entry
     assert entry.title == f"PGE {ACCOUNT_ID}"
@@ -469,11 +476,15 @@ async def test_config_flow_logs_in_and_creates_the_entry(e2e: EndToEnd) -> None:
             assert PASSWORD not in repr(request.json)
             assert PASSWORD not in str(request.url)
 
-    # Two password logins in the whole set-up: the config flow's, and one for
-    # the sync. The poll and the backfill job share the second token, because
-    # the login budget never replaces a token obtained less than 60 s ago.
-    assert e2e.backend.password_logins == 2
-    assert e2e.backend.refresh_logins == 0
+    # Neither the first poll nor the backfill should send another SMS.
+    assert e2e.backend.password_logins == 1
+    assert e2e.backend.sms_verifications == int(e2e.backend.sms_code is not None)
+    assert e2e.backend.refresh_logins == 1
+    assert "password" not in entry.data
+    assert "synthetic-sms-session" not in repr(entry.data)
+    if e2e.backend.sms_code is not None:
+        assert e2e.backend.sms_code not in repr(entry.data)
+    assert await _statistics(e2e.hass, _external("consumption"))
 
 
 async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
@@ -759,12 +770,13 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     freezer.tick(timedelta(seconds=62))
     await _settle(hass)
     freezer.tick(timedelta(seconds=62))
-    logins = backend.password_logins
+    logins = backend.refresh_logins
     hourly_before = len(backend.usage_requests("HOURLY"))
     await e2e.call("refresh", {"entry_id": entry_id})
     await _settle(hass, lambda: e2e.coordinator.sync_progress.status == "complete")
     # The sync token is more than 60 s old, so the refresh logs in once.
-    assert backend.password_logins == logins + 1
+    assert backend.refresh_logins == logins + 1
+    assert backend.password_logins == 1
     # The correction window again: 07-20, 07-21, 07-22.
     assert len(backend.usage_requests("HOURLY")) == hourly_before + 3
     assert e2e.coordinator.sync_progress.message == "Refresh done"
@@ -834,7 +846,8 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
 
     # Still the one login of the user's refresh: the backfill job reuses that
     # token, which is less than 60 s old.
-    assert backend.password_logins == logins + 1
+    assert backend.refresh_logins == logins + 1
+    assert backend.password_logins == 1
     await async_wait_recording_done(hass)
 
 
@@ -874,7 +887,8 @@ async def test_download_diagnostics(e2e: EndToEnd) -> None:
     }
 
     entry_data = result["config_entry_data"]
-    for key in ("email", "password", "account_id"):
+    assert "password" not in entry_data
+    for key in ("email", "refresh_credential", "account_id"):
         assert entry_data[key] == "**REDACTED**", key
     # Serialized the way the download is; no secret survives anywhere in it.
     text = json_dumps(result)
