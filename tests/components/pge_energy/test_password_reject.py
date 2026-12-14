@@ -153,7 +153,7 @@ async def test_other_auth_errors_do_not_set_the_reject():
 
 
 @pytest.mark.asyncio
-async def test_reject_round_trips_through_persisted_data():
+async def test_upgrade_stops_reporting_a_legacy_reject_when_refresh_works():
     fresh = _manager()
     assert fresh.persistable_auth_data()[CONF_PASSWORD_REJECTED] is False
 
@@ -164,7 +164,7 @@ async def test_reject_round_trips_through_persisted_data():
     assert persisted[CONF_PASSWORD_REJECTED] is True
 
     restored = await _manager_built_by_setup({**_entry_data(), **persisted})
-    assert restored.password_rejected is True
+    assert restored.password_rejected is False
     login = AsyncMock(return_value=_result())
     with patch(_LOGIN, login):
         await restored.ensure_valid_token(force=True)
@@ -209,15 +209,37 @@ def _entry_data(**extra) -> dict:
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stored", "expected"),
-    [({CONF_PASSWORD_REJECTED: True}, True), ({CONF_PASSWORD_REJECTED: False}, False), ({}, False)],
-    ids=["stored-true", "stored-false", "absent"],
-)
-async def test_setup_passes_the_stored_reject_to_the_manager(stored, expected):
-    mgr = await _manager_built_by_setup(_entry_data(**stored))
-    assert mgr.password_rejected is expected
+@pytest.mark.parametrize("has_refresh", [True, False])
+async def test_setup_discards_legacy_password_before_polling(has_refresh):
+    entry = MagicMock()
+    entry.data = _entry_data(**{CONF_PASSWORD_REJECTED: True})
+    if not has_refresh:
+        del entry.data[CONF_REFRESH_CREDENTIAL]
+    hass = MagicMock()
+    hass.config_entries.async_update_entry.side_effect = lambda e, *, data: setattr(e, "data", data)
+    with (
+        patch.object(pge_integration, "PGEAuthManager", side_effect=_SetupStoppedError),
+        pytest.raises(_SetupStoppedError),
+    ):
+        await pge_integration.async_setup_entry(hass, entry)
+    assert CONF_PASSWORD not in entry.data
+    assert not entry.data.get(CONF_PASSWORD_REJECTED)
+    assert entry.data[CONF_ACCOUNT_KEY] == ACCOUNT_KEY
+    coord = _coordinator(await _manager_built_by_setup(entry.data), data=entry.data)
+    prior = _full_day_intervals(today_local() - timedelta(days=1))
+    coord._recent_intervals = list(prior)
+    coord.data = {"intervals": list(prior), "failed_days": []}
+    login = AsyncMock(return_value=_result())
+    with patch(_LOGIN, login):
+        response = await _poll(coord)
+    if has_refresh:
+        assert login.await_args.kwargs["password"] is None
+        assert login.await_args.kwargs["refresh_credential"] == REFRESH
+        coord.entry.async_start_reauth.assert_not_called()
+    else:
+        login.assert_not_awaited()
+        coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+        assert response["stale"] and coord.recent_intervals == prior
 
 
 # --- Saving new credentials clears the reject --------------------------------
@@ -281,16 +303,18 @@ async def test_saving_new_credentials_clears_the_reject(kind):
     # The flow validated with the typed password only, never the stored refresh credential.
     assert login.await_args.kwargs["refresh_credential"] is None
     saved = update.call_args.kwargs["data"]
-    assert saved[CONF_PASSWORD] == NEW_PASSWORD
+    assert CONF_PASSWORD not in saved
+    assert saved[CONF_REFRESH_CREDENTIAL] == REFRESH
     assert saved[CONF_PASSWORD_REJECTED] is False
 
-    # The reload builds a manager from the saved data; its next renewal sends the new password.
+    # A later poll must use only the new session, without sending another SMS.
     mgr = await _manager_built_by_setup(saved)
     assert mgr.password_rejected is False
     renew = AsyncMock(return_value=_result())
     with patch(_LOGIN, renew):
         await mgr.ensure_valid_token(force=True)
-    assert renew.await_args.kwargs["password"] == NEW_PASSWORD
+    assert renew.await_args.kwargs["password"] is None
+    assert renew.await_args.kwargs["refresh_credential"] == REFRESH
 
 
 @pytest.mark.asyncio
@@ -428,7 +452,7 @@ class _Portal:
         self.passwords: list[str] = []
         self.refreshes: list[str] = []
 
-    async def cognito_password(self, _session, *, email, password):
+    async def cognito_password(self, _session, *, email, password, allow_sms_mfa=False):
         self.passwords.append(password)
         if self.password_error is not None:
             raise self.password_error

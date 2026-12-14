@@ -875,7 +875,7 @@ async def test_rate_limit_while_setup_checks_the_account_is_rate_limited() -> No
             encrypted_person_id="enc-person",
             account_ids=[ACCOUNT_ID],
             expires_at=None,
-            refresh_credential=None,
+            refresh_credential=REFRESH,
         )
     )
     with (

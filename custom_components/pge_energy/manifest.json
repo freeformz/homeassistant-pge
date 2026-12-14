@@ -9,7 +9,7 @@
     "energy.energy_prices"
   ],
   "codeowners": [
-    "@ascasso"
+    "@freeformz"
   ],
   "config_flow": true,
   "connectivity": [
@@ -21,10 +21,10 @@
     "panel_custom",
     "websocket_api"
   ],
-  "documentation": "https://github.com/ascasso/homeassistant-pge",
+  "documentation": "https://github.com/freeformz/homeassistant-pge",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/ascasso/homeassistant-pge/issues",
+  "issue_tracker": "https://github.com/freeformz/homeassistant-pge/issues",
   "requirements": [],
-  "version": "0.15.1"
+  "version": "0.16.0"
 }

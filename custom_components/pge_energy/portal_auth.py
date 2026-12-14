@@ -43,6 +43,7 @@ from .exceptions import (
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
     PGERateLimitError,
+    PGERefreshRejectedError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +55,9 @@ COGNITO_USER_POOL_ID = "us-west-2_rnEzd20tN"
 COGNITO_URL = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/"
 COGNITO_AUTH_FLOW = "USER_PASSWORD_AUTH"
 COGNITO_REFRESH_FLOW = "REFRESH_TOKEN_AUTH"
+_AUTH_TIMEOUT = aiohttp.ClientTimeout(total=45)
+_SMS_MFA = "SMS_MFA"
+_MFA_UNSUPPORTED = "PGE account requires an unsupported MFA challenge"
 
 # Cap password InitiateAuth calls to avoid account lockout on credential rejects.
 # Only a connection that could not be opened (DNS, refused, TLS, connect
@@ -62,10 +66,13 @@ COGNITO_REFRESH_FLOW = "REFRESH_TOKEN_AUTH"
 MAX_LOGIN_ATTEMPTS = 2
 _MAX_CONNECTION_RETRIES = 5
 
-# Observed Cognito challenge names that mean MFA (fail closed).
+# Cognito challenges that must not be mistaken for a password refusal.
 _MFA_CHALLENGE_NAMES = frozenset(
     {
-        "SMS_MFA",
+        _SMS_MFA,
+        "SMS_OTP",
+        "EMAIL_MFA",
+        "EMAIL_OTP",
         "SOFTWARE_TOKEN_MFA",
         "SELECT_MFA_TYPE",
         "MFA_SETUP",
@@ -117,22 +124,39 @@ class PortalAuthResult:
     password_rejected: bool = False
 
 
+class SmsMfaRequiredError(PGEMfaUnsupportedError):
+    """A password sign-in can continue with an SMS code supplied by the user."""
+
+    __slots__ = ("_session", "_username")
+
+    def __init__(self, *, username: str, session: str) -> None:
+        super().__init__("PGE sign-in requires an SMS verification code")
+        self._username = username
+        self._session = session
+
+
+class InvalidSmsCodeError(PGEAuthenticationError):
+    """Cognito rejected the supplied verification code."""
+
+
+class ExpiredSmsCodeError(PGEAuthenticationError):
+    """The code or its Cognito challenge session can no longer be used."""
+
+
 def classify_challenge(payload: dict[str, Any]) -> None:
     """Fail-closed challenge detection from observed + generic signals.
 
-    Observed portal/Cognito signals:
-    - ChallengeName in {SMS_MFA, SOFTWARE_TOKEN_MFA, SELECT_MFA_TYPE, MFA_SETUP}
-    - status == MFA_REQUIRED (Amplify adapter return shape)
-
-    Also keeps the generic key-name heuristic for boolean-ish flags.
+    Only an interactive Cognito password sign-in can handle SMS_MFA directly.
+    Other callers reject challenge names, the Amplify MFA_REQUIRED status,
+    and generic boolean-ish challenge flags.
     """
     challenge_name = payload.get("ChallengeName") or payload.get("challengeName")
     if isinstance(challenge_name, str) and challenge_name in _MFA_CHALLENGE_NAMES:
-        raise PGEMfaUnsupportedError("PGE account requires MFA; this integration does not support MFA")
+        raise PGEMfaUnsupportedError(_MFA_UNSUPPORTED)
 
     status = payload.get("status")
     if status == "MFA_REQUIRED":
-        raise PGEMfaUnsupportedError("PGE account requires MFA; this integration does not support MFA")
+        raise PGEMfaUnsupportedError(_MFA_UNSUPPORTED)
 
     for key, value in payload.items():
         key_l = str(key).lower()
@@ -140,7 +164,7 @@ def classify_challenge(payload: dict[str, Any]) -> None:
         if not truthy:
             continue
         if any(token in key_l for token in ("mfa", "otp", "twofactor", "2fa")):
-            raise PGEMfaUnsupportedError("PGE account requires MFA; this integration does not support MFA")
+            raise PGEMfaUnsupportedError(_MFA_UNSUPPORTED)
         if any(token in key_l for token in ("captcha", "recaptcha")):
             raise PGECaptchaUnsupportedError("PGE login requires CAPTCHA/device challenge; unsupported")
 
@@ -192,24 +216,33 @@ class _CognitoForbiddenError(PGEConnectionError):
     """
 
 
-def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: int | None = None) -> None:
+def _classify_cognito_error(
+    payload: dict[str, Any], *, auth_flow: str, status: int | None = None, responding_to_sms: bool = False
+) -> None:
     """Map observed Cognito error/challenge payloads to typed exceptions.
 
-    ``auth_flow`` matters because Cognito reuses the same error types for both
-    flows. In the refresh flow ``NotAuthorizedException`` means the refresh
-    token is no longer valid, which says nothing about the stored password.
-    Only the password flow may raise ``PGEPasswordRejectedError``.
+    Cognito reuses error types across password, refresh and challenge requests.
+    Only the initial password request can raise ``PGEPasswordRejectedError``.
     """
     classify_challenge(payload)
 
     err_type = str(payload.get("__type") or payload.get("code") or "")
     message = str(payload.get("message") or payload.get("Message") or "")
     combined = f"{err_type} {message}".lower()
-    password_flow = auth_flow == COGNITO_AUTH_FLOW
-    # The password error is used only when Cognito definitely refused the
-    # password. Every other failure stays a plain authentication error.
+    password_flow = auth_flow == COGNITO_AUTH_FLOW and not responding_to_sms
+    # The password error is used only when Cognito definitely refused the password.
     rejected = PGEPasswordRejectedError if password_flow else PGEAuthenticationError
 
+    if responding_to_sms:
+        error_name = err_type.rsplit("#", 1)[-1]
+        if error_name == "CodeMismatchException":
+            raise InvalidSmsCodeError("PGE SMS verification code is incorrect")
+        message_l = message.lower()
+        if error_name == "ExpiredCodeException" or (
+            error_name in {"NotAuthorizedException", "InvalidParameterException"}
+            and ("invalid session" in message_l or ("session" in message_l and "expired" in message_l))
+        ):
+            raise ExpiredSmsCodeError("PGE SMS code or sign-in session expired")
     if "captcha" in combined or "recaptcha" in combined:
         raise PGECaptchaUnsupportedError("PGE login requires CAPTCHA/device challenge; unsupported")
     if "passwordresetrequired" in combined:
@@ -236,10 +269,12 @@ def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: 
     if "usernotfound" in combined:
         raise rejected("PGE login rejected (incorrect username or password)")
     if "notauthorized" in combined:
-        if not password_flow:
-            raise PGEAuthenticationError("PGE refresh credential rejected")
+        if auth_flow == COGNITO_REFRESH_FLOW:
+            raise PGERefreshRejectedError("PGE refresh credential rejected")
+        if responding_to_sms:
+            raise PGEAuthenticationError("PGE SMS verification not authorized")
         if "incorrect username or password" in combined:
-            raise PGEPasswordRejectedError("PGE login rejected (incorrect username or password)")
+            raise rejected("PGE login rejected (incorrect username or password)")
         # NotAuthorizedException also covers a disabled user and a sign-in
         # blocked by Cognito's risk checks. Neither proves the password wrong.
         if "disabled" in combined:
@@ -323,11 +358,22 @@ async def _post_json(
         raise PGEConnectionError(host_detail(f"PGE auth connection error ({type(exc).__name__})", url)) from exc
 
 
+def _sms_username(parameters: object, sign_in_username: str) -> str:
+    """Prefer the user pool identifier over the sign-in alias, as Amplify does."""
+    if isinstance(parameters, dict):
+        for key in ("USERNAME", "USER_ID_FOR_SRP"):
+            value = parameters.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return sign_in_username
+
+
 async def _cognito_initiate_auth(
     session: aiohttp.ClientSession,
     *,
     auth_flow: str,
     auth_parameters: dict[str, str],
+    allow_sms_mfa: bool = False,
 ) -> dict[str, Any]:
     status, payload = await _post_json(
         session,
@@ -339,6 +385,14 @@ async def _cognito_initiate_auth(
             "AuthParameters": auth_parameters,
         },
     )
+    if status == 200 and allow_sms_mfa and auth_flow == COGNITO_AUTH_FLOW and payload.get("ChallengeName") == _SMS_MFA:
+        challenge_session = payload.get("Session")
+        sign_in_username = auth_parameters.get("USERNAME")
+        if isinstance(challenge_session, str) and challenge_session.strip() and sign_in_username:
+            raise SmsMfaRequiredError(
+                username=_sms_username(payload.get("ChallengeParameters"), sign_in_username),
+                session=challenge_session,
+            )
     classify_challenge(payload)
     if "AuthenticationResult" in payload:
         return payload["AuthenticationResult"]
@@ -691,6 +745,7 @@ async def _cognito_password_auth(
     *,
     email: str,
     password: str,
+    allow_sms_mfa: bool = False,
 ) -> dict[str, Any]:
     """Cognito ``USER_PASSWORD_AUTH`` step only; returns ``AuthenticationResult``.
 
@@ -716,6 +771,7 @@ async def _cognito_password_auth(
                     "USERNAME": email,
                     "PASSWORD": password,
                 },
+                allow_sms_mfa=allow_sms_mfa,
             )
         except _NotSentError as exc:
             last_connection_error = exc
@@ -744,7 +800,7 @@ async def _complete_password_login(
     *,
     host_resolver: ApiHostResolver | None = None,
 ) -> PortalAuthResult:
-    """Turn an accepted password login into an Apigee bearer and account list."""
+    """Turn a completed password sign-in into an Apigee bearer and account list."""
     id_token = auth_result.get("IdToken")
     refresh_token = auth_result.get("RefreshToken")
     if not isinstance(id_token, str) or not id_token:
@@ -759,6 +815,32 @@ async def _complete_password_login(
         expires_at=expires_at,
         refresh_credential=refresh_token if isinstance(refresh_token, str) else None,
     )
+
+
+async def async_submit_sms_code(challenge: SmsMfaRequiredError, code: str) -> PortalAuthResult:
+    """Submit one user-supplied code, then exchange the Cognito ID token."""
+    async with aiohttp.ClientSession(timeout=_AUTH_TIMEOUT) as session:
+        status, payload = await _post_json(
+            session,
+            COGNITO_URL,
+            headers=_cognito_headers("AWSCognitoIdentityProviderService.RespondToAuthChallenge"),
+            body={
+                "ChallengeName": _SMS_MFA,
+                "ChallengeResponses": {"USERNAME": challenge._username, "SMS_MFA_CODE": code},
+                "ClientId": COGNITO_CLIENT_ID,
+                "Session": challenge._session,
+            },
+        )
+        # Never retry the challenge request: Cognito may already have used the code.
+        _classify_cognito_error(payload, auth_flow=COGNITO_AUTH_FLOW, status=status, responding_to_sms=True)
+        if status >= 400:
+            raise PGEAuthenticationError(f"PGE SMS verification failed (HTTP {status})")
+        if "ChallengeName" in payload:
+            raise PGEAuthenticationError("PGE sign-in requires an additional unsupported challenge")
+        auth_result = payload.get("AuthenticationResult")
+        if not isinstance(auth_result, dict):
+            raise PGEAuthenticationError("PGE SMS verification returned no AuthenticationResult")
+        return await _complete_password_login(session, auth_result)
 
 
 async def _refresh_with_cognito_token(
@@ -805,8 +887,9 @@ async def async_login_or_refresh(
     - Cognito definitely rejected the password (``PGEPasswordRejectedError``):
       use the refresh credential, and return ``password_rejected=True`` so the
       caller stops sending that password.
-    - MFA/CAPTCHA (fail closed) and throttle or lockout (must not be amplified):
-      propagate without a second Cognito call.
+    - MFA/CAPTCHA and throttle or lockout propagate without a second Cognito call.
+      A password sign-in without a refresh credential may raise ``SmsMfaRequiredError``
+      so an interactive caller can prompt for the code.
     - A Cognito outage (HTTP 5xx, ``InternalErrorException``, a non-JSON
       answer) or an HTTP 403 is a ``PGEConnectionError`` and propagates
       without a refresh; an HTTP 429 is a throttle (fork issue 125).
@@ -831,13 +914,14 @@ async def async_login_or_refresh(
     if not email:
         raise PGEAuthenticationError("Email is required for PGE credential auth")
 
-    timeout = aiohttp.ClientTimeout(total=45)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=_AUTH_TIMEOUT) as session:
         password_rejected = False
         refused: PGEAuthenticationError | None = None
         if password:
             try:
-                auth_result = await _cognito_password_auth(session, email=email, password=password)
+                auth_result = await _cognito_password_auth(
+                    session, email=email, password=password, allow_sms_mfa=refresh_credential is None
+                )
             except PGEPasswordRejectedError:
                 if on_password_rejected is not None:
                     on_password_rejected()
