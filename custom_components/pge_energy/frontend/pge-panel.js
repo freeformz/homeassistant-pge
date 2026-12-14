@@ -1310,7 +1310,8 @@ details.usage-accounting .usage-accounting-body { padding: 0 0 4px; }
   .insights-cost-grid,
   .grid-2 { grid-template-columns: 1fr; }
 }
-@container pge (max-width: 720px) {
+/* Reserve space for the longest sync text even when the current status is shorter. */
+@container pge (max-width: 800px) {
   .section-tabs [role="tab"] span { display: none; }
 }
 @container pge (max-width: 560px) {
