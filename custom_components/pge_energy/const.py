@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from enum import StrEnum
 
 DOMAIN = "pge_energy"
-VERSION = "0.16.2"
+VERSION = "0.16.3"
 PLATFORMS = ["sensor", "binary_sensor", "event"]
 
 # Custom panel (registered once per HA instance, not per entry).
