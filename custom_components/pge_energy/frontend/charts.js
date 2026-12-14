@@ -12,14 +12,14 @@ import {
   projectDirectionalUsage,
   symmetricExtent,
   todPeriodForPacific,
-} from "./data.js?v=0.16.1";
+} from "./data.js?v=0.16.2";
 import {
   chromeColors,
   galleryPalette,
   seriesColors,
   tooltipTheme,
   withAlpha,
-} from "./theme.js?v=0.16.1";
+} from "./theme.js?v=0.16.2";
 
 export { seriesColors };
 

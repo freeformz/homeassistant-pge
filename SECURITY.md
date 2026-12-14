@@ -10,6 +10,7 @@
 
 - Bearer / access tokens
 - Refresh / session secrets
+- Cognito device keys, SRP proofs, salts, verifiers and generated device passwords
 - Encrypted person IDs
 - Full account numbers
 - Email addresses
@@ -28,7 +29,7 @@ Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so
 
 | Data                                 | Location         | Notes                                                                      |
 | ------------------------------------ | ---------------- | -------------------------------------------------------------------------- |
-| Email and refresh token             | HA config entry  | Not encrypted; see [Credentials at rest](#credentials-at-rest)             |
+| Email, refresh token and device key | HA config entry  | Not encrypted; see [Credentials at rest](#credentials-at-rest)             |
 | Short-lived access token             | HA config entry  | Written back after each renewal; not encrypted                             |
 | Immutable `account_key`              | HA config entry  | Not derived from renewable person IDs                                      |
 | Encrypted account / premise / SA ids | HA config entry  | Opaque portal identifiers for billing/programs; redact in diagnostics/logs |
@@ -37,7 +38,7 @@ Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so
 
 ## Credentials at rest
 
-Home Assistant stores the email, refresh token and short-lived access token in `.storage/core.config_entries`.
+Home Assistant stores the email, access and refresh tokens and confirmed device key in `.storage/core.config_entries`.
 That file is not encrypted. The integration removes legacy passwords on entry setup. Backups made before
 the upgrade may still include a password. Disabled entries keep their previous data until they are loaded.
 
@@ -56,6 +57,11 @@ Diagnostics redact these fields (see below), so a diagnostics download does not 
 Keep two-step authentication enabled. Passwords and verification codes are used only during interactive
 sign-in. The pending challenge stays in memory. If the refresh token is refused, sign in again through HA.
 There is no SMS forwarding, code storage or automatic password fallback.
+
+Home Assistant proves the password using Cognito SRP. When Cognito supplies new device metadata at sign-in,
+HA confirms the device with the Cognito access token and a fresh verifier. HA does not opt in to remembering
+the device for sign-in. The generated device password and verifier are discarded. Only the confirmed device
+key accompanies refresh requests; it is never sent to the PGE usage or billing endpoints.
 
 ## Diagnostics redaction
 

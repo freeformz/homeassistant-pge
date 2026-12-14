@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from enum import StrEnum
 
 DOMAIN = "pge_energy"
-VERSION = "0.16.1"
+VERSION = "0.16.2"
 PLATFORMS = ["sensor", "binary_sensor", "event"]
 
 # Custom panel (registered once per HA instance, not per entry).
@@ -29,6 +29,7 @@ DEFAULT_INCLUDE_BILLING = True
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_REFRESH_CREDENTIAL = "refresh_credential"
+CONF_DEVICE_KEY = "cognito_device_key"
 # True after PGE definitely rejected the stored password. Stored as an explicit
 # bool because entry-data merges cannot delete a key; saving new credentials
 # writes False.

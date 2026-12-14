@@ -16,6 +16,7 @@ from .const import (
     COGNITO_RATE_LIMIT_MAX_SECONDS,
     CONF_ACCOUNT_ID,
     CONF_BEARER_TOKEN,
+    CONF_DEVICE_KEY,
     CONF_ENCRYPTED_ACCOUNT_NUMBER,
     CONF_ENCRYPTED_PERSON_ID,
     CONF_ENCRYPTED_PREMISE_ID,
@@ -256,6 +257,8 @@ class PGEAuthManager:
         encrypted_sa_id: str | None = None,
         hass: Any | None = None,
         password_rejected: bool = False,
+        *,
+        device_key: str | None = None,
     ) -> None:
         self._token = PGEToken(access_token=token, expires_at=token_expires_at)
         # Used only without hass or email (CLI, tests); otherwise the budget is
@@ -270,6 +273,7 @@ class PGEAuthManager:
         self._email = email
         self._password = password
         self._refresh_credential = refresh_credential
+        self._device_key = device_key if refresh_credential else None
         self._refresh_rejected = False
         # Set once PGE definitely rejected the stored password. Renewals then
         # use only the refresh credential until new credentials are saved,
@@ -368,6 +372,8 @@ class PGEAuthManager:
         if skew_seconds is None:
             skew_seconds = TOKEN_EXPIRY_SKEW_SECONDS
         expires_at = self._token.expires_at
+        if expires_at is not None and expires_at.utcoffset() is None:
+            expires_at = None
         issued = self._login_budget().issued(self._token.access_token)
         if expires_at is not None and issued is not None and expires_at <= issued.obtained_at:
             # An expiry already past when the token arrived (clock difference,
@@ -438,6 +444,8 @@ class PGEAuthManager:
             data[CONF_TOKEN_EXPIRES_AT] = self._token.expires_at.isoformat()
         if self._refresh_credential:
             data[CONF_REFRESH_CREDENTIAL] = self._refresh_credential
+            if self._device_key:
+                data[CONF_DEVICE_KEY] = self._device_key
         if self._encrypted_account_number:
             data[CONF_ENCRYPTED_ACCOUNT_NUMBER] = self._encrypted_account_number
         if self._encrypted_premise_id:
@@ -577,12 +585,10 @@ class PGEAuthManager:
     async def ensure_valid_token(self, *, force: bool = False) -> str:
         """Return a usable access token, renewing when needed.
 
-        ``force=True`` re-authenticates (use at the start of a sync job) unless
-        this process obtained the current token less than
-        ``TOKEN_FRESH_WINDOW_SECONDS`` ago; a job that starts right after
-        another reuses that token. Otherwise renews when expired or near
-        expiry in credential mode. Concurrent callers share one renewal via
-        the lock. While forced renewals are paused, a needed login raises
+        In credential mode, renew only at or near expiry unless ``force=True``.
+        Neither path renews a token obtained in the last
+        ``TOKEN_FRESH_WINDOW_SECONDS``. Concurrent callers share one renewal
+        via the lock. While forced renewals are paused, a needed login raises
         ``PGETokenRejectedError`` without any network call.
         """
         async with self._lock:
@@ -655,7 +661,9 @@ class PGEAuthManager:
         if self._refresh_rejected:
             raise PGERefreshRejectedError("PGE refresh credential rejected")
 
-        password = None if self._password_rejected else self._password
+        # A bound credential must be refreshed with its confirmed device. A
+        # fresh password login could replace it with an unbound credential.
+        password = None if self._password_rejected or self._device_key else self._password
         if not password and not self._refresh_credential:
             if self._password_rejected:
                 raise PGEPasswordRejectedError("PGE rejected the stored password; update PGE credentials")
@@ -671,6 +679,7 @@ class PGEAuthManager:
                 email=self._email or "",
                 password=password,
                 refresh_credential=self._refresh_credential,
+                device_key=self._device_key,
                 host_resolver=self.host_resolver,
                 # Called before the refresh credential is tried, so the reject
                 # is kept whatever the refresh ends in (connection error,
@@ -702,3 +711,5 @@ class PGEAuthManager:
             self._encrypted_person_id = result.encrypted_person_id
         if result.refresh_credential:
             self._refresh_credential = result.refresh_credential
+        if result.device_key and self._refresh_credential:
+            self._device_key = result.device_key

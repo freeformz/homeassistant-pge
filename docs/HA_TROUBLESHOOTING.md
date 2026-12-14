@@ -2,6 +2,10 @@
 
 ## A refresh fails right after sign-in
 
+If the previous version rejected the first refresh after SMS, restart HA on the new version and
+choose **Configure → Update credentials** once. An old session cannot acquire a device key by reloading.
+The first sync can use the sign-in bearer; check the next scheduled sync after the bearer expires as well.
+
 On the PGE integration page select **Menu → Enable debug logging** before signing in. Use
 **Configure → Update credentials** once. After the first poll, disable debug logging. Filter the
 log to `PGE auth trace:` lines only. Do not share the complete log. The separate GraphQL
@@ -9,7 +13,8 @@ diagnostic capture option is not needed.
 
 - `device_metadata` and `device_key_present` describe the sign-in response, not whether a device
   has been confirmed. No device keys are recorded by this trace.
-- `forced=True bearer_due=False` means the poll requested renewal before the normal expiry window.
+- `device confirmed` means Cognito accepted registration. On the next renewal `refresh device_bound=True`
+  means HA supplied the associated key. You should not see a forced renewal just because a poll started.
 - `category` is a fixed label for a rejected refresh. `invalid_refresh` alone does not establish
   whether a device key is required. An accepted renewal may omit a replacement refresh token.
 

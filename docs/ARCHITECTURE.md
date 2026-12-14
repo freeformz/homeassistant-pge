@@ -47,11 +47,12 @@ flowchart TD
 ### Authentication (production)
 
 1. Setup collects **email + password + account number** (required). Same login may create multiple entries with different account numbers; separate logins each get their own entry.
-2. Cognito either authenticates immediately or requests an SMS code. Only the interactive flow can
-   answer that challenge. Exchange the resulting ID token for a PGE bearer and check account access.
+2. HA starts Cognito SRP and answers the password-verifier challenge off the event loop. After any SMS
+   challenge, confirm the device if Cognito supplies device metadata. Exchange the ID token for a PGE bearer.
 3. Validate yesterday's usage before setup. Keep the account key stable across **Update credentials**
-   and reauthentication. Save tokens and identifiers, never the password, SMS code or pending challenge.
-4. HA background tasks renew with the refresh credential under the auth manager's lock. Expired or revoked
+   and reauthentication. Save the confirmed device key with its refresh token, never the password, SMS code or pending challenge.
+4. Polls and backfill reuse valid bearers. On expiry or rejection the auth manager serializes renewal and
+   sends the bound key, if any, with the refresh token. Expired or revoked
    sessions require interactive sign-in. A network failure, throttle or CAPTCHA is not a password rejection.
    See [Auth discovery](AUTH_DISCOVERY.md) for cooldowns and failure handling.
 
