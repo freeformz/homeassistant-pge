@@ -434,6 +434,9 @@ def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
         "newest_interval": (freshness.newest_interval.isoformat() if freshness.newest_interval else None),
         "data_age_seconds": freshness.data_age_seconds,
         "last_api_error": freshness.last_api_error,
+        "last_poll_at": coordinator.last_poll_at.isoformat() if coordinator.last_poll_at else None,
+        "pending_publication": coordinator.import_store.pending_publication,
+        "failed_days": len(coordinator.import_store.unresolved_dates()),
         "auth_expiration": (auth.token_expires_at.isoformat() if auth.token_expires_at else None),
         "statements_revision": _statements_revision(coordinator),
     }

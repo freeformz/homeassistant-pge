@@ -2567,11 +2567,20 @@ export function redactSyncText(value) {
     .slice(0, 1200);
 }
 
+/** Ignore transient counts while the job is still trying other history tiers. */
+export function syncUnresolvedFailures(status = {}) {
+  if (status.status === "backfilling" || status.status === "refreshing") return 0;
+  return Number(status.failed_days ?? status.failedDays ?? 0);
+}
+
 export function syncHasReportableError(status = {}) {
-  const failed = Number(status.failed_days || status.failedDays || 0);
   const state = String(status.status || "");
   return Boolean(
-    failed > 0 || status.error || status.last_api_error || state === "error" || state === "failed",
+    status.error ||
+      status.last_api_error ||
+      state === "error" ||
+      state === "failed" ||
+      syncUnresolvedFailures(status) > 0,
   );
 }
 
@@ -2591,9 +2600,8 @@ export function syncIssueUrl({ version, haVersion, sync } = {}) {
     error ? `Error: ${error}` : "",
     status.last_successful_update ? `Last successful update: ${status.last_successful_update}` : "",
     status.newest_interval ? `Newest interval: ${status.newest_interval}` : "",
-    Number(status.failed_days || status.failedDays || 0) > 0
-      ? `Failed days: ${Number(status.failed_days || status.failedDays)}`
-      : "",
+    status.last_poll_at ? `Last checked: ${status.last_poll_at}` : "",
+    syncUnresolvedFailures(status) > 0 ? `Failed days: ${syncUnresolvedFailures(status)}` : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -2723,15 +2731,14 @@ export function createBillPdfOpener({ callWS, open, resolveUrl, now = () => Date
 }
 
 export function syncPillState(status = {}) {
-  const failed = Number(status.failed_days || status.failedDays || 0);
   const state = String(status.status || "idle");
-  if (failed > 0 || status.error || state === "error" || state === "failed") {
-    return { tone: "critical", text: "Sync issue" };
-  }
+  if (syncHasReportableError(status)) return { tone: "critical", text: "Sync issue" };
   if (state === "backfilling") {
     const pct = Math.round(Number(status.percent) || 0);
     return { tone: "warn", text: `Backfilling ${pct}%` };
   }
+  if (state === "refreshing") return { tone: "warn", text: "Refreshing" };
+  if (status.pending_publication) return { tone: "warn", text: "Waiting for PGE" };
   if (state === "complete") return { tone: "good", text: "Synced" };
   return { tone: "warn", text: state === "idle" ? "Sync status" : state };
 }

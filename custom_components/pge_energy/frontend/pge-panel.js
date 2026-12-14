@@ -57,6 +57,7 @@ import {
   syncHasReportableError,
   syncIssueUrl,
   syncPillState,
+  syncUnresolvedFailures,
   resolvePanelTab,
   projectDirectionalUsage,
   projectUsageSeries,
@@ -74,7 +75,7 @@ import {
   todPeriodForPacific,
   todRateAt,
   todWeekDays,
-} from "./data.js?v=0.16.2";
+} from "./data.js?v=0.16.3";
 import {
   baseloadFloor,
   cycleCumulative,
@@ -111,8 +112,8 @@ import {
   duckHourProfiles,
   duckMonthBars,
   hasExport,
-} from "./chart-series.js?v=0.16.2";
-import { galleryDayWindow, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.16.2";
+} from "./chart-series.js?v=0.16.3";
+import { galleryDayWindow, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.16.3";
 import {
   createBarChart,
   createLineChart,
@@ -123,9 +124,9 @@ import {
   ensureEcharts,
   renderHeatmap,
   seriesColors,
-} from "./charts.js?v=0.16.2";
-import { sparklineSvg } from "./svg-helpers.js?v=0.16.2";
-import { applyPanelTheme, todColors } from "./theme.js?v=0.16.2";
+} from "./charts.js?v=0.16.3";
+import { sparklineSvg } from "./svg-helpers.js?v=0.16.3";
+import { applyPanelTheme, todColors } from "./theme.js?v=0.16.3";
 
 /** @type {Record<string, string>} */
 export const PANEL_SECTION_ANCHORS = {
@@ -3688,13 +3689,20 @@ class PgeEnergyPanel extends HTMLElement {
     document.addEventListener("click", this._onSyncPopOutside);
   }
 
-  _syncPopHtml(sync) {
+  _publicationNote(sync) {
+    if (!sync.pending_publication) return "";
+    return `<p class="muted">Waiting for the remaining hours of ${this._escape(sync.pending_publication)}. Home Assistant checks again automatically.</p>`;
+  }
+
+  _syncPopHtml(sync, statusText) {
     const row = (label, value) => {
       const text = value == null || value === "" ? "" : String(value);
       if (!text) return "";
       return `<dt>${this._escape(label)}</dt><dd>${this._escape(text)}</dd>`;
     };
     const lastOk = this._fmtPacificDateTime(sync.last_successful_update);
+    const lastChecked = this._fmtPacificDateTime(sync.last_poll_at);
+    const failedDays = syncUnresolvedFailures(sync);
     const newest = this._fmtPacificDateTime(sync.newest_interval) ||
       this._fmtPacificDateTime(stateDisplay(this._hass, this._account?.entity_ids?.latest_interval, ""));
     const report = syncHasReportableError(sync)
@@ -3708,12 +3716,15 @@ class PgeEnergyPanel extends HTMLElement {
       : "";
     return `
       <dl>
-        ${row("Status", sync.status || "idle")}
-        ${row("Phase", sync.phase)}
-        ${row("Last success", lastOk || "Not yet")}
+        ${row("Status", statusText)}
+        ${row("Phase", sync.pending_publication ? "" : sync.phase)}
+        ${row("Last full success", lastOk || "Not yet")}
+        ${row("Last checked", lastChecked)}
+        ${row("Unresolved failures", failedDays > 0 ? failedDays : "")}
         ${row("Latest interval", newest)}
-        ${row("Detail", sync.message)}
+        ${row("Detail", sync.pending_publication ? "" : sync.message)}
       </dl>
+      ${this._publicationNote(sync)}
       ${sync.error ? `<p class="error">${this._escape(sync.error)}</p>` : ""}
       ${
         sync.last_api_error && sync.last_api_error !== sync.error
@@ -3750,29 +3761,31 @@ class PgeEnergyPanel extends HTMLElement {
     }
     const pop = this.shadowRoot.getElementById("sync-pop");
     if (pop) {
-      const popHtml = this._syncPopHtml(sync);
-      const sig = `${pill.text}|${sync.status || ""}|${sync.phase || ""}|${sync.message || ""}|${sync.error || ""}|${sync.last_api_error || ""}|${sync.last_successful_update || ""}`;
-      if (pop.dataset.sig !== sig) {
-        pop.dataset.sig = sig;
-        pop.innerHTML = popHtml;
+      const html = this._syncPopHtml(sync, pill.text);
+      if (!pop.firstChild || this._syncPopHtmlLast !== html) {
+        this._syncPopHtmlLast = html;
+        pop.innerHTML = html;
       }
     }
     if (!el) return;
     const pct = sync.percent ?? 0;
-    const status = sync.status || "idle";
+    const active = sync.status === "backfilling" || sync.status === "refreshing";
     const eta =
-      sync.eta_seconds != null ? `ETA ${Math.round(sync.eta_seconds / 60)} min` : "";
+      active && sync.eta_seconds != null ? `ETA ${Math.round(sync.eta_seconds / 60)} min` : "";
     el.innerHTML = `
       <div class="sync-row">
-        <strong>${this._escape(status)}</strong>
-        <span class="muted">${this._escape(sync.phase || "")}</span>
+        <strong>${this._escape(pill.text)}</strong>
+        <span class="muted">${active ? this._escape(sync.phase || "") : ""}</span>
         <span class="muted">${eta}</span>
       </div>
-      <div class="sync-row">
-        <progress max="100" value="${pct}"></progress>
-        <span>${pct}%</span>
-      </div>
-      <div class="muted">${this._escape(sync.message || "")}</div>
+      ${active ? `
+        <div class="sync-row">
+          <progress max="100" value="${pct}"></progress>
+          <span>${pct}%</span>
+        </div>
+        <div class="muted">${this._escape(sync.message || "")}</div>
+      ` : ""}
+      ${this._publicationNote(sync)}
       ${sync.error ? `<div class="error">${this._escape(sync.error)}</div>` : ""}
       <div class="sync-row">
         <button class="btn" type="button" id="btn-refresh">Refresh</button>
@@ -7160,8 +7173,26 @@ class PgeEnergyPanel extends HTMLElement {
             stateDisplay(this._hass, e.auth_expiration)
         )}</strong></div>
         <div class="entity-row"><span>Last API error</span><strong>${this._escape(
-          sync.last_api_error || stateDisplay(this._hass, e.last_api_error)
+          "last_api_error" in sync ? sync.last_api_error || "—" : stateDisplay(this._hass, e.last_api_error)
         )}</strong></div>
+        <div class="entity-row"><span>Last full success</span><strong>${this._escape(
+          this._fmtPacificDateTime(sync.last_successful_update) || "Not yet"
+        )}</strong></div>
+        <div class="entity-row"><span>Last checked</span><strong>${this._escape(
+          this._fmtPacificDateTime(sync.last_poll_at) || "—"
+        )}</strong></div>
+        ${
+          sync.pending_publication
+            ? `<div class="entity-row"><span>Waiting for PGE</span><strong>${this._escape(
+                `${sync.pending_publication} (retries automatically)`
+              )}</strong></div>`
+            : ""
+        }
+        ${
+          syncUnresolvedFailures(sync) > 0
+            ? `<div class="entity-row"><span>Unresolved failures</span><strong>${syncUnresolvedFailures(sync)}</strong></div>`
+            : ""
+        }
         <div class="entity-row"><span>Sync phase</span><strong>${this._escape(sync.phase || "—")}</strong></div>
         <div class="entity-row"><span>Sync detail</span><strong>${this._escape(sync.message || "—")}</strong></div>
         <div class="entity-row"><span>Sync error</span><strong>${this._escape(sync.error || "—")}</strong></div>

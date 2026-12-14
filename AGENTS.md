@@ -34,6 +34,10 @@
 
 ## Learned Workspace Facts
 
+- For sync status, compare the hourly tip and billing activity, not just the last complete usage poll or a bearer expiry.
+  `failed_local_dates` is a retry queue, not a user-visible count. Keep legacy dates retryable and never clear one
+  simply because its hours are already in recorder. See [the poll contract](docs/DATA_CONTRACT.md#home-assistant-consumption-of-this-contract).
+
 - This repo (`homeassistant-pge`) is a Home Assistant custom integration under `custom_components/pge_energy` (PGE Energy / Portland General Electric), prepped for public HACS distribution.
 - Local live HA for browser UAT is started with `./scripts/start.sh` (via `scripts/dev_ha_live_server.py`) at `http://127.0.0.1:8123`; stop with `./scripts/stop.sh`; run dirs live under `outputs/ha_live/` (gitignored). On bare `./scripts/start.sh` HA (no Supervisor), `homeassistant.restart` from the UI can kill the process without bringing it back—use `./scripts/stop.sh` then `./scripts/start.sh`.
 - In-process harness is `scripts/dev_ha_harness.py` with outputs under `outputs/ha_harness/`; `.env` loading is opt-in via `env_loader` and must never auto-load in tests/CI.
